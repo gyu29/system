@@ -128,6 +128,49 @@ hit_classifier:              # plan 6.5 method 2: LightGBM multiclass (tp | sl |
   num_threads: 0
   seed: 0
 
+# ---------------------------------------------------------------------------------------------------
+# Phases 7-10 thresholds. PRE-SET: fixed here before any robustness test, holdout evaluation, retrain or
+# monitoring run, and NEVER tuned afterwards (like `criteria`). Where the plan is vague ("reasonable
+# turnover", "modestly", "conclusions unchanged") the number below is the binding definition. These
+# sections fit no model: they are left out of the model-config hash, and `fast` cannot override them.
+
+robustness:                  # plan 7: one pass/fail/not_run row per test, every failure documented
+  sub_periods: [[2010, 2014], [2015, 2019], [2020, 2021]]   # IC > 0 in each; overall IC > 0 without any one
+  optional_sub_periods: [[2008, 2009]]   # tested only if the OOF covers it (first test year 2010: not_run)
+  max_sector_share: 0.40     # no sector carries > 40% of the decile 10 - decile 1 spread
+  min_sector_names: 5        # sector-neutral benchmark: smaller date x sector groups use the date mean
+  max_ablation_drop: 0.5     # "hurts modestly": IC without any one family >= 50% of the all-features IC
+  max_shuffled_ic: 0.01      # permutation: |mean IC| < 0.01 ...
+  max_shuffled_tstat: 2.0    # ... or |Newey-West t| < 2
+  permutation_seed: 0        # fixed seed of the within-date label shuffle
+  portfolio_top_fraction: 0.20   # annually rebalanced equal-weight top quintile
+  max_annual_turnover: 0.8   # "reasonable turnover": mean one-way annual turnover <= 80%
+  crash_years: [2008, 2020]  # TP/SL regime test: the majority must survive removing these years
+  gap_risk_cost_multiplier: 2.0  # gap-risk re-run: stops at the next open AND 2x costs
+  max_neighbour_sharpe_gap: 0.15 # "changes smoothly": +-1 grid step neighbours within 0.15 net Sharpe
+  min_ic_names: 10           # tests 1-3: names a date (or date x size tercile) needs for its IC to count
+
+production:                  # plans 9 and 10: holdout go/no-go, monthly job, annual retrain
+  holdout_min_label_coverage: 0.95   # holdout runs only once >= 95% of its 12m labels have matured
+  holdout_min_tstat: 2.0     # go/no-go: paired IC test vs B2 (and the B0 test) need Newey-West t >= 2
+  retrain_ic_tolerance: 0.005    # promote a candidate only if mean IC >= incumbent - 0.005 (and criteria >=)
+  report_top_n: 20           # names listed at the top and bottom of the monthly report
+
+monitor:                     # plan 10 live monitoring; coverage drift uses criteria.coverage_range
+  rolling_months: 12         # rolling window of every live statistic (prediction months)
+  nw_lags_3m: 3              # Newey-West lags of the live 3m IC t-stat (3m labels overlap 3 months)
+  nw_lags_6m: 6              # ... and of the live 6m IC
+  psi_bins: 10               # PSI bins at the reference (dev features_raw) deciles
+  psi_alert: 0.25            # alert when a feature's PSI > 0.25
+  universe_change_alert: 0.10    # alert when the universe count moves > 10% vs the previous month-end
+  nonnull_change_alert: 0.10     # alert when a feature's non-null rate moves > 10 points ...
+  nonnull_trailing_months: 12    # ... vs its trailing 12-month mean
+  tpsl_drift_alert: 0.10     # alert when realized tp-first / sl-first rates miss predictions by > 10 points
+  stop_cluster_multiple: 3.0 # stop cluster: a month's stop-hit share > 3x its trailing average
+  kill_switch_max_mean_ic: 0.0   # kill switch: rolling 12m live 3m IC mean < 0 ...
+  kill_switch_tstat: -2.0    # ... with Newey-West t < -2 ...
+  kill_switch_min_months: 12 # ... over >= 12 matured months -> fall back to B2
+
 fast:                        # `--fast`: small runs and tests. Never changes folds, purge or criteria.
   lgbm: {seeds: [0, 1], tune: false, n_estimators: 500, early_stopping_rounds: 50}
   quantile: {n_estimators: 500, early_stopping_rounds: 50}

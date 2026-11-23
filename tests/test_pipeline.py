@@ -424,12 +424,41 @@ def test_criterion_six_fails_a_no_tp_pair_with_miscalibrated_p_sl(mcfg):
     barriers = barriers.with_columns(pl.Series("outcome", np.where(np.arange(n) % 10 == 0, "sl", "time")))
     sel.k_tp, sel.k_sl, sel.verdict = None, 0.5, "exit_orders"
     sel.summary = sel.summary.with_columns(pl.lit(None, dtype=pl.Float64).alias("k_tp"))
+    # held-out numbers that match hold exactly: calibration is the only failing part
+    sel.holdout = dict(sel.holdout or {}) | {"sharpe": 1.0, "hold_sharpe": 1.0, "max_dd": -0.2, "hold_max_dd": -0.2}
     report, checks, _ = evaluate_forecast(forecast, labels, barriers, b_oof, b_table, mcfg, sel=sel)
     hc = report["hit_calibration"]
     assert hc["tested"] == ["sl", "time"] and hc["worst"] in ("sl", "time")
     assert hc["gaps"]["sl"] == pytest.approx(0.8) and hc["gap"] == pytest.approx(0.8)
     assert checks[-1].status == "fail" and "P(SL hit first)" in checks[-1].detail
+    assert "below hold" not in checks[-1].detail and "worse than hold" not in checks[-1].detail
     assert "per class" in report_markdown(report | {"provenance": {"synthetic": True}})
+
+
+def test_criterion_six_is_match_or_beat_hold_through_evaluate_forecast(mcfg):
+    # plan 0: a pair that only MATCHES hold (so the verdict is risk_reference) passes when calibrated
+    forecast, labels, barriers, b_oof, b_table, sel = eval_inputs(1.0)
+    n = forecast.height
+    forecast = forecast.with_columns(pl.lit(0.0).alias("p_tp"), pl.lit(0.1).alias("p_sl"), pl.lit(0.9).alias("p_none"))
+    barriers = barriers.with_columns(pl.Series("outcome", np.where(np.arange(n) % 10 == 0, "sl", "time")))
+    sel.k_tp, sel.k_sl, sel.verdict = None, 0.5, "risk_reference"
+    sel.summary = sel.summary.with_columns(pl.lit(None, dtype=pl.Float64).alias("k_tp"))
+    match = {"sharpe": 1.0, "hold_sharpe": 1.0, "max_dd": -0.2, "hold_max_dd": -0.2, "nw_tstat": 0.0}
+    sel.holdout = dict(sel.holdout or {}) | match
+    _, checks, _ = evaluate_forecast(forecast, labels, barriers, b_oof, b_table, mcfg, sel=sel)
+    assert checks[-1].status == "pass", checks[-1].detail
+    assert "match-or-beat" in checks[-1].detail and "RISK REFERENCE" in checks[-1].detail
+    # Sharpe a hair below hold fails
+    sel.holdout = sel.holdout | {"sharpe": 0.99}
+    _, checks, _ = evaluate_forecast(forecast, labels, barriers, b_oof, b_table, mcfg, sel=sel)
+    assert checks[-1].status == "fail" and "below hold" in checks[-1].detail
+    # the hold pair passes by identity
+    forecast, labels, barriers, b_oof, b_table, sel = eval_inputs(1.0)
+    sel.k_tp, sel.k_sl, sel.verdict = None, None, "risk_reference"
+    sel.summary = sel.summary.with_columns(pl.lit(None, dtype=pl.Float64).alias("k_tp"),
+                                           pl.lit(None, dtype=pl.Float64).alias("k_sl"))
+    _, checks, _ = evaluate_forecast(forecast, labels, barriers, b_oof, b_table, mcfg, sel=sel)
+    assert checks[-1].status == "pass" and "plain hold" in checks[-1].detail
 
 
 def test_coverage_is_judged_on_dates_with_a_fitted_conformal_offset(mcfg):
@@ -490,3 +519,133 @@ def test_choose_lgbm_keeps_the_objective_winner_unless_a_grid_point_beats_it(mon
         assert (winner.num_leaves, winner.learning_rate) == (2 * base.num_leaves + 1, base.learning_rate * 1.5)
         assert info["grid_table"]["winner"].sum() == 1
     assert info["winner"] == dataclasses.asdict(winner)
+
+
+# B2 columns of score (DESIGN_710 A) ----------------------------------------------------------------
+
+
+def test_score_without_a_composite_has_null_b2_scores_and_an_uncalibrated_half(scoring_inputs):
+    from ltforecast.pipeline import B2_SCORE_COLS
+
+    features, raw, prices, securities = scoring_inputs
+    out = score(stub_models(), features, raw, prices, securities)
+    assert out.columns[-5:] == ["trained_through", *B2_SCORE_COLS]
+    assert out["b2_score"].null_count() == out.height and out["b2_rank_pct"].null_count() == out.height
+    assert out["b2_prob"].to_list() == [0.5] * out.height and not out["b2_prob_calibrated"].any()
+    assert out["b2_prob_calibrated"].dtype == pl.Boolean
+
+
+def test_score_b2_columns_rank_the_full_cross_section_then_filter(scoring_inputs):
+    features, raw, prices, securities = scoring_inputs
+    models = dataclasses.replace(
+        stub_models(min_cross_section=3),
+        b2=NoLabels(lambda df: -2 * df["f"].to_numpy()),           # composite ranks opposite to the ensemble
+        isotonic_b2=SimpleNamespace(predict=lambda s: np.clip(s, 0.25, 0.75)),
+    )
+    out = score(models, features, raw, prices, securities)
+    # f = 0.1, -0.2, 0.3 -> b2 = -0.2, 0.4, -0.6: ranks 2, 3, 1 of 3 -> (r - 0.5) / 3
+    assert out["b2_score"].to_list() == pytest.approx([-0.2, 0.4, -0.6] * 2)
+    assert out["b2_rank_pct"].to_list() == pytest.approx([0.5, 5 / 6, 1 / 6] * 2)
+    assert out["b2_prob"].to_list() == pytest.approx([0.5, 0.75, 0.25] * 2)
+    assert out["b2_prob_calibrated"].all()
+    # the ensemble columns are untouched by the B2 model
+    assert out["rank_pct"].to_list() == pytest.approx([0.5, 1 / 6, 5 / 6] * 2)
+    sub = score(models, features, raw, prices, securities, security_ids=[2])
+    assert sub.equals(out.filter(pl.col("security_id") == 2)) and sub["b2_rank_pct"].to_list() == pytest.approx([5 / 6] * 2)
+    assert models.b2.seen  # predict was called without any label column
+    empty = score(models, features, raw, prices, securities, security_ids=[99])
+    assert empty.height == 0 and empty.columns == list(SCORE_COLS) and empty["b2_prob_calibrated"].dtype == pl.Boolean
+
+
+def test_score_falls_back_to_the_ensembles_composite_member(scoring_inputs):
+    features, raw, prices, securities = scoring_inputs
+    models = stub_models()
+    models.ensemble.members_ = {"lgbm": None, "composite": NoLabels(lambda df: df["f"].to_numpy() * 0 + 1.0)}
+    out = score(models, features, raw, prices, securities)
+    assert out["b2_score"].to_list() == [1.0] * out.height and out["b2_rank_pct"].to_list() == pytest.approx([0.5] * 6)
+    assert not out["b2_prob_calibrated"].any()  # no isotonic_b2: 0.5
+
+
+def test_load_final_reads_the_b2_files_and_checks_their_run(tmp_path):
+    from ltforecast.models.io import save_model
+
+    _write_final(tmp_path)
+    side = {"run_id": "r1", "trained_through": "2013-12-31", "columns": ["a", "b"]}
+    assert load_final(tmp_path).b2 is None and load_final(tmp_path).isotonic_b2 is None  # a pre-Phase-7 dir
+    meta = json.loads((tmp_path / "metadata.json").read_text())
+    (tmp_path / "metadata.json").write_text(json.dumps(meta | {"b2": {"files": ["b2", "isotonic_b2"]}}))
+    with pytest.raises(FileNotFoundError):  # listed in metadata.json but missing
+        load_final(tmp_path)
+    save_model({"name": "b2"}, tmp_path / "b2.pkl", side)
+    save_model(None, tmp_path / "isotonic_b2.pkl", side)
+    m = load_final(tmp_path)
+    assert m.b2 == {"name": "b2"} and m.isotonic_b2 is None
+    save_model({"name": "b2"}, tmp_path / "b2.pkl", side | {"run_id": "r2"})
+    with pytest.raises(ValueError, match="b2.pkl"):
+        load_final(tmp_path)
+
+
+# retrain helpers -----------------------------------------------------------------------------------
+
+
+def test_matured_cutoff_steps_the_horizon_along_the_calendar():
+    from ltforecast.pipeline import matured_cutoff
+
+    cal = _weekdays(dt.date(2020, 1, 1), 30)  # 2020-01-01 (Wed) ... 30 weekdays
+    dates = [cal[0], cal[4], cal[9], cal[20]]
+    # horizon 5 days: the window of cal[i] ends at cal[i + 5]
+    assert matured_cutoff(dates, cal, cal[14], 5) == cal[9]   # cal[9] ends at cal[14]: matured (<=)
+    assert matured_cutoff(dates, cal, cal[13], 5) == cal[4]
+    assert matured_cutoff(dates, cal, cal[4], 5) is None
+    assert matured_cutoff(dates, cal, dt.date(2030, 1, 1), 10) == cal[9]  # cal[20] runs off the calendar
+    assert matured_cutoff([], cal, cal[-1], 5) is None
+
+
+def test_run_paths_default_to_the_live_locations(tmp_path):
+    from ltforecast.pipeline import final_dir, oof_dir, reports_dir, run_paths
+    from ltforecast.store import Store
+
+    store = Store(tmp_path / "data")
+    rp = run_paths(store)
+    assert (rp.oof, rp.reports, rp.final) == (oof_dir(store), reports_dir(store), final_dir(store))
+    cand = tmp_path / "data" / "models" / "candidates" / "abc"
+    rp = run_paths(store, cand)
+    assert (rp.oof, rp.reports, rp.final) == (cand / "oof", cand / "reports", cand / "final")
+
+
+def test_live_writes_are_refused_once_the_holdout_result_exists(tmp_path):
+    import ltforecast.pipeline as P
+    from ltforecast.store import Store
+
+    store = Store(tmp_path / "data")
+    for what in ("baselines", "train", "fit-final"):
+        P.refuse_live_after_holdout(store, None, what)  # no result yet: allowed
+    (store.root / "holdout").mkdir(parents=True)
+    P.refuse_live_after_holdout(store, None, "fit-final")  # data/holdout/ alone (a refused attempt): allowed
+    (store.root / "holdout" / "RESULT.json").write_text("{}")
+    with pytest.raises(P.LiveModelsLocked, match="retrain"):
+        P.refuse_live_after_holdout(store, None, "fit-final")
+    P.refuse_live_after_holdout(store, tmp_path / "candidate", "fit-final")  # a retrain candidate: allowed
+    # every live entry point refuses before reading or writing anything
+    for fn in (P.run_baselines, P.train, P.fit_final):
+        with pytest.raises(P.LiveModelsLocked):
+            fn(store, None, None, None)
+    assert sorted(p.name for p in store.root.iterdir()) == ["holdout"]
+
+
+def test_live_writes_are_refused_once_the_holdout_labels_were_opened(tmp_path):
+    import ltforecast.holdout as H
+    import ltforecast.pipeline as P
+    from ltforecast.store import Store
+
+    store = Store(tmp_path / "data")
+    # the literal paths in pipeline.py are holdout.py's
+    assert H.opened_path(store) == store.root / "holdout" / "LABELS_OPENED.json"
+    assert H.result_path(store) == store.root / "holdout" / "RESULT.json"
+    H.opened_path(store).parent.mkdir(parents=True)
+    H.opened_path(store).write_text("{}")
+    # labels opened, no result (a run that died): the live models stay frozen; a candidate dir is allowed
+    for what in ("baselines", "train", "fit-final"):
+        with pytest.raises(P.LiveModelsLocked, match="ABORTED"):
+            P.refuse_live_after_holdout(store, None, what)
+    P.refuse_live_after_holdout(store, tmp_path / "candidate", "fit-final")

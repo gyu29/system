@@ -189,7 +189,10 @@ def spot_check_sample(prices: pl.DataFrame, securities: pl.DataFrame, n: int = 2
     )
 
 
-def run_all(store: Store, cfg: Config, report_dir: Path | None = None) -> list[CheckResult]:
+def run_all(store: Store, cfg: Config, report_dir: Path | None = None, *, today: dt.date | None = None
+            ) -> list[CheckResult]:
+    """Every data-quality check. `today` (default: the clock) bounds "filed after today"; the CLI and the
+    monthly job pass their own clock."""
     prices = store.scan("prices_daily").collect()
     securities = store.scan("securities").collect()
     fund = store.scan("fundamentals_pit").collect()
@@ -198,7 +201,7 @@ def run_all(store: Store, cfg: Config, report_dir: Path | None = None) -> list[C
     q = cfg.quality
 
     results = [
-        check_no_future_available(fund, macro, dt.date.today()),
+        check_no_future_available(fund, macro, today or dt.date.today()),
         check_price_jumps(prices, q.max_daily_move_without_action),
         check_split_consistency(prices),
         check_share_basis(fund, prices),

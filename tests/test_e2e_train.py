@@ -290,11 +290,14 @@ def test_final_fits_and_calibration_never_see_gap_or_holdout_rows(run):
         assert c["date_max"] <= cfg.dates.dev_end, c
         if c["label_end_max"] is not None:  # every training label ended before the holdout opened
             assert c["label_end_max"] < cfg.dates.holdout_start, c
+    # fit_isotonic runs twice in fit-final: the ensemble's map and B2's (isotonic_b2, Phase 7)
+    assert len(_calls(run, "fit_isotonic", "fit-final")) == 2
+    assert len(_calls(run, "latest_conformal_offset", "fit-final")) == 1
     for name in ("fit_isotonic", "latest_conformal_offset"):
-        (c,) = _calls(run, name, "fit-final")
-        assert c["oof_max"] <= cfg.dates.dev_end and c["labels_max"] <= cfg.dates.dev_end, (name, c)
-    (iso,) = _calls(run, "fit_isotonic", "fit-final")
-    assert iso["labels_end"] < cfg.dates.holdout_start
+        for c in _calls(run, name, "fit-final"):
+            assert c["oof_max"] <= cfg.dates.dev_end and c["labels_max"] <= cfg.dates.dev_end, (name, c)
+    for iso in _calls(run, "fit_isotonic", "fit-final"):
+        assert iso["labels_end"] < cfg.dates.holdout_start
     for phase in ("train", "fit-final"):
         for c in _calls(run, "barrier_labels", phase):
             assert c["entries_max"] <= cfg.dates.dev_end, (phase, c)

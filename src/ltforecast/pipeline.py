@@ -49,12 +49,13 @@ import polars as pl
 
 from ltforecast.dataset import KEYS, label_columns, modeling_frame
 from ltforecast.validation import metrics as M
-from ltforecast.validation.experiments import config_hash, git_state, log_new, trial_count
+from ltforecast.validation.experiments import code_hash, config_hash, git_state, log_new, trial_count
 from ltforecast.validation.runner import fit_on_all, walk_forward
 from ltforecast.validation.splitter import Fold, walk_forward_folds
 
 if TYPE_CHECKING:
     from ltforecast.config import BarrierRules, Config
+    from ltforecast.dataset import HoldoutToken
     from ltforecast.features.catalog import Catalog
     from ltforecast.modelconfig import ModelConfig
     from ltforecast.store import Store
@@ -63,7 +64,11 @@ FORECAST_COLS = (
     "date", "security_id", "fold", "pred", "rank_pct", "prob", "prob_calibrated", "q10", "q50", "q90",
     "sigma_hat", "p_tp", "p_sl", "p_none", "tp_level", "sl_level",
 )
-SCORE_COLS = tuple(c for c in FORECAST_COLS if c != "fold") + ("trained_through",)
+# B2 (factor composite) columns of `score`, appended after trained_through so the existing prefix is
+# unchanged: b2_score = FactorComposite raw score, b2_rank_pct = its per-date percentile, b2_prob = the
+# isotonic map fitted on the B2 OOF (0.5 with b2_prob_calibrated False when there is none).
+B2_SCORE_COLS = ("b2_score", "b2_rank_pct", "b2_prob", "b2_prob_calibrated")
+SCORE_COLS = tuple(c for c in FORECAST_COLS if c != "fold") + ("trained_through",) + B2_SCORE_COLS
 Q_COLS = ("q10", "q50", "q90")
 PROB_COLS = ("p_tp", "p_sl", "p_none")
 VOL_TARGET = "log_rvol_12m"
@@ -95,6 +100,51 @@ def reports_dir(store: Store) -> Path:
     return store.root / "reports"
 
 
+@dataclass(frozen=True)
+class RunPaths:
+    """Where one train / fit_final run reads and writes: OOF pieces + train_state.json (`oof`), reports
+    (`reports`) and the final models (`final`)."""
+
+    oof: Path
+    reports: Path
+    final: Path
+
+
+def run_paths(store: Store, out_dir: Path | str | None = None) -> RunPaths:
+    """The live locations (data/models/oof, data/reports, data/models/final) when `out_dir` is None, else
+    <out_dir>/oof, <out_dir>/reports, <out_dir>/final (a retrain candidate: models/candidates/<run_id>)."""
+    if out_dir is None:
+        return RunPaths(oof_dir(store), reports_dir(store), final_dir(store))
+    out = Path(out_dir)
+    return RunPaths(out / "oof", out / "reports", out / "final")
+
+
+class LiveModelsLocked(RuntimeError):
+    """The locked holdout has been evaluated (data/holdout/RESULT.json exists): the live train outputs and
+    models/final are the evaluated run and may only change through `ltforecast retrain` (a candidate under
+    models/candidates/, promoted by the pre-set rule)."""
+
+
+def refuse_live_after_holdout(store: Store, out_dir: Path | str | None, what: str) -> None:
+    """Raise LiveModelsLocked when `what` would write the LIVE locations (out_dir None) after the holdout
+    result exists or its labels were opened. Keyed on RESULT.json or LABELS_OPENED.json: the holdout itself refits
+    models/final before it writes the marker (and RESULT.json after it), so it is never refused here. An
+    opened-but-unfinished holdout (no RESULT.json) keeps the live models frozen as that run left them.
+    (The paths are holdout.result_path / opened_path; holdout.py imports this module, so it is not imported here.)"""
+    if out_dir is not None:
+        return
+    result, opened = store.root / "holdout" / "RESULT.json", store.root / "holdout" / "LABELS_OPENED.json"
+    if result.exists():
+        raise LiveModelsLocked(
+            f"{what} refused: the locked holdout was evaluated ({result}), so the "
+            "live models are the evaluated run; use `ltforecast retrain --through D` (a candidate, promoted only "
+            "by the pre-set rule)")
+    if opened.exists():
+        raise LiveModelsLocked(
+            f"{what} refused: the holdout labels were opened ({opened}) by a run that wrote no result, so the live "
+            "models are frozen as that run left them; inspect holdout/ABORTED.json and resolve by hand")
+
+
 def provenance(store: Store) -> dict:
     """data/core/PROVENANCE.json written by `build`; {"synthetic": None} when it is missing."""
     path = store.root / "core" / "PROVENANCE.json"
@@ -120,25 +170,59 @@ class Inputs:
     securities: pl.DataFrame
     calendar: pl.Series
     delist: pl.DataFrame
-    through: dt.date
+    through: dt.date             # last prediction date in `frame`
+    asof: dt.date | None = None  # unlocked runs only: every label of `frame` ended on or before it
+    periods: tuple[str, ...] = ("dev",)
+    unlock: HoldoutToken | None = field(default=None, repr=False)  # passed on to loaders that filter periods
 
     @property
     def labels(self) -> pl.DataFrame:
         return self.frame.select(*KEYS, *label_columns(self.frame.columns))
 
 
-def load_inputs(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, through: dt.date | None = None
-                ) -> Inputs:
+def load_inputs(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, through: dt.date | None = None,
+                periods: Sequence[str] = ("dev",), unlock: HoldoutToken | None = None) -> Inputs:
+    """Default (no `unlock`): dev rows dated <= `through` (default dev_end, never later), every label
+    window ending before holdout_start.
+
+    With a HoldoutToken (`unlock`, only `production.retrain` after the holdout was evaluated, via
+    `holdout.post_holdout_token`): rows of `periods` whose longest label window (the max horizon in
+    trading days along the benchmark calendar) ended on or before `through`, an AS-OF date; see
+    `matured_cutoff`. Inputs.through is then the last such prediction date and Inputs.asof = `through`."""
     from ltforecast.labels import delisting_returns
 
-    through = cfg.dates.dev_end if through is None else through
-    if through > cfg.dates.dev_end:
-        raise ValueError(f"through {through} is after dev_end {cfg.dates.dev_end}: holdout rows stay locked")
-    frame = modeling_frame(store, cfg, catalog, periods=("dev",)).filter(pl.col("date") <= through)
-    if frame.is_empty():
-        raise ValueError("no development rows: run `ltforecast labels` and `ltforecast features` first")
+    periods = tuple(periods)
     calendar = store.scan("benchmark_daily").select("date").collect().to_series().sort()
-    check_labels_before_holdout(frame, calendar, max(cfg.labels.horizons.values()), cfg.dates.holdout_start)
+    horizon_days = max(cfg.labels.horizons.values())
+    asof = None
+    if unlock is None:
+        if periods != ("dev",):
+            raise ValueError(f"periods {periods} need a HoldoutToken (unlock=): only dev rows without one")
+        through = cfg.dates.dev_end if through is None else through
+        if through > cfg.dates.dev_end:
+            raise ValueError(f"through {through} is after dev_end {cfg.dates.dev_end}: holdout rows stay locked")
+        frame = modeling_frame(store, cfg, catalog, periods=("dev",)).filter(pl.col("date") <= through)
+        if frame.is_empty():
+            raise ValueError("no development rows: run `ltforecast labels` and `ltforecast features` first")
+        check_labels_before_holdout(frame, calendar, horizon_days, cfg.dates.holdout_start)
+    else:
+        from ltforecast.dataset import HoldoutLockedError, HoldoutToken
+
+        if not isinstance(unlock, HoldoutToken):  # never just "not None": the token is the lock
+            raise HoldoutLockedError("unlock must be a HoldoutToken (holdout.post_holdout_token)")
+        if through is None:
+            raise ValueError("an unlocked run needs an explicit as-of date (through=)")
+        asof = through
+        frame = modeling_frame(store, cfg, catalog, periods=periods, unlock=unlock).filter(pl.col("date") <= asof)
+        cutoff = matured_cutoff(frame["date"].unique(), calendar, asof, horizon_days) if frame.height else None
+        if cutoff is None:
+            raise ValueError(f"no prediction date of periods {periods} has a label window ended by {asof}")
+        frame = frame.filter(pl.col("date") <= cutoff)
+        for c in (c for c in frame.columns if c.startswith("label_end_")):
+            end = frame[c].max()
+            if end is not None and end > asof:
+                raise ValueError(f"{c} reaches {end}, after the as-of date {asof}")
+        through = cutoff
     folds = walk_forward_folds(frame["date"].unique(), mcfg.validation, through)
     raw = (
         store.scan("features_raw")
@@ -150,8 +234,25 @@ def load_inputs(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, 
     securities = store.scan("securities").collect()
     return Inputs(
         frame=frame, folds=folds, features_raw=raw, prices=prices, securities=securities, calendar=calendar,
-        delist=delisting_returns(securities, cfg.delisting, calendar), through=through,
+        delist=delisting_returns(securities, cfg.delisting, calendar), through=through, asof=asof, periods=periods,
+        unlock=unlock,
     )
+
+
+def matured_cutoff(dates: pl.Series | Sequence[dt.date], calendar: pl.Series, asof: dt.date, horizon_days: int
+                   ) -> dt.date | None:
+    """The last prediction date in `dates` whose `horizon_days`-trading-day window along `calendar` ends
+    on or before `asof` (the same stepping as `check_labels_before_holdout` and the label builder); None
+    if there is none. A window running past the calendar end has not matured."""
+    ds = pl.Series(list(dates), dtype=pl.Date).drop_nulls().unique().sort()
+    if ds.is_empty():
+        return None
+    cal = calendar.sort().to_numpy()
+    i = np.searchsorted(cal, ds.to_numpy(), side="right") - 1 + horizon_days
+    ok = (i >= horizon_days) & (i < len(cal))
+    ends = np.where(ok, cal[np.minimum(i, len(cal) - 1)], np.datetime64("NaT", "D"))
+    matured = ok & (ends <= np.datetime64(asof, "D"))
+    return ds.filter(pl.Series(matured)).max() if matured.any() else None
 
 
 def check_labels_before_holdout(frame: pl.DataFrame, calendar: pl.Series, horizon_days: int,
@@ -220,16 +321,19 @@ def _evaluate(oof: pl.DataFrame, labels: pl.DataFrame, mcfg: ModelConfig, pred: 
                       n_deciles=mcfg.metrics.n_deciles)
 
 
-def run_baselines(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, inputs: Inputs | None = None
-                  ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
-    """B0-B3 walked forward. Writes models/oof/<name>.parquet and reports/baselines.csv; logs one trial
-    per baseline. Returns (table, {name: oof}). The table's vs_b2_* columns are the paired IC test."""
+def run_baselines(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, inputs: Inputs | None = None,
+                  out_dir: Path | str | None = None) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
+    """B0-B3 walked forward. Writes models/oof/<name>.parquet and reports/baselines.csv (under `out_dir`
+    when given, see `run_paths`); logs one trial per baseline. Returns (table, {name: oof}). The
+    table's vs_b2_* columns are the paired IC test."""
     from ltforecast.models.baselines import baseline_factories
 
+    refuse_live_after_holdout(store, out_dir, "baselines")
     inp = inputs or load_inputs(store, cfg, mcfg, catalog)
     _need_folds(inp.folds)
     labels = inp.labels
-    out_dir = oof_dir(store)
+    rp = run_paths(store, out_dir)
+    out_dir = rp.oof
     out_dir.mkdir(parents=True, exist_ok=True)
     oofs, rows, ics = {}, [], {}
     for name, make in baseline_factories(catalog, mcfg.baselines).items():
@@ -246,8 +350,8 @@ def run_baselines(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog
         t = M.paired_ic_test(ics[row["model"]], ics[B2], mcfg.metrics.nw_lags)
         row["vs_b2_mean_diff"], row["vs_b2_tstat"] = t["mean_diff"], t["nw_tstat"]
     table = pl.DataFrame(rows)
-    reports_dir(store).mkdir(parents=True, exist_ok=True)
-    table.write_csv(reports_dir(store) / "baselines.csv")
+    rp.reports.mkdir(parents=True, exist_ok=True)
+    table.write_csv(rp.reports / "baselines.csv")
     return table, oofs
 
 
@@ -408,10 +512,22 @@ def spread_deflated_sharpe(spread: np.ndarray, n_trials: int, var_sr: float | No
 # train-state provenance ----------------------------------------------------------------------------
 
 
+def model_config_hash(mcfg: ModelConfig) -> str:
+    """Hash of the model-fitting part of model.yaml: the yaml minus the robustness / production /
+    monitor sections (`modelconfig.NON_MODEL_SECTIONS`), which change no fitted model, so editing a
+    monitor threshold does not invalidate trained models. Equal to `config_hash(mcfg.raw)` for a yaml
+    without those sections."""
+    from ltforecast.modelconfig import model_fit_raw
+
+    return config_hash(model_fit_raw(mcfg.raw))
+
+
 def effective_config_hash(mcfg: ModelConfig) -> str:
-    """Hash of the model.yaml AND the fast flag: `config_hash(mcfg.raw)` alone is the same for a --fast
-    and a full run, because `raw` is the un-merged yaml."""
-    return config_hash({"raw": mcfg.raw, "fast": mcfg.fast})
+    """Hash of the model.yaml (model-fitting part, see `model_config_hash`) AND the fast flag: the yaml
+    alone is the same for a --fast and a full run, because `raw` is the un-merged yaml."""
+    from ltforecast.modelconfig import model_fit_raw
+
+    return config_hash({"raw": model_fit_raw(mcfg.raw), "fast": mcfg.fast})
 
 
 def data_fingerprint(frame: pl.DataFrame) -> dict[str, str]:
@@ -440,8 +556,17 @@ def check_train_state(state: dict, mcfg: ModelConfig, through: dt.date) -> None:
         raise ValueError(f"through {through} is after the train run's last date {state['dev_end']}: re-run train")
 
 
-def train(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog) -> TrainResult:
-    """Walk-forward training and the train report (module docstring, steps 1-9). Dev rows only."""
+def train(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, through: dt.date | None = None,
+          periods: Sequence[str] = ("dev",), unlock: HoldoutToken | None = None,
+          out_dir: Path | str | None = None) -> TrainResult:
+    """Walk-forward training and the train report (module docstring, steps 1-9). Dev rows only.
+
+    The keywords exist for the annual retrain (`production.retrain`); their defaults are today's run
+    (dev rows through dev_end, outputs in data/models/oof and data/reports). `through` / `periods` /
+    `unlock` select the rows (`load_inputs`: with a HoldoutToken, `through` is an AS-OF date and only
+    rows whose labels ended by it are used; folds are still calendar years from first_test_year, up to
+    the last matured date). `out_dir`: write the OOF pieces, train_state.json and the reports under
+    <out_dir>/oof and <out_dir>/reports instead of the live locations (`run_paths`)."""
     from ltforecast.calibrate import walk_forward_conformal, walk_forward_isotonic
     from ltforecast.exits import exit_entries, position_paths, select_pair, signal_exit_days
     from ltforecast.explain import FoldImportance, importance_stability
@@ -450,19 +575,22 @@ def train(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog) -> Tra
     from ltforecast.models.quantile import QuantileModel, width_vol_correlation
     from ltforecast.models.vol import LVOL_COLS, VolModel, oos_r2_by_fold, vol_frame
 
+    refuse_live_after_holdout(store, out_dir, "train")
     started = time.time()
-    inp = load_inputs(store, cfg, mcfg, catalog)
+    code = code_hash()  # the code that runs this train (holdout.py requires it to be the frozen tree's)
+    inp = load_inputs(store, cfg, mcfg, catalog, through=through, periods=periods, unlock=unlock)
+    rp = run_paths(store, out_dir)
     folds, rules, exp = inp.folds, mcfg.validation, mcfg.experiments_dir
     _need_folds(folds)
     labels, cols, cal = inp.labels, catalog.model_columns(), mcfg.calibration
     barriers = cfg.labels.barriers
     horizon = cfg.labels.horizons[barriers.horizon]
     fold_names = [f.name for f in folds]
-    out_dir = oof_dir(store)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    oof_out = rp.oof
+    oof_out.mkdir(parents=True, exist_ok=True)
 
     # 1. baselines
-    base_table, base_oof = run_baselines(store, cfg, mcfg, catalog, inputs=inp)
+    base_table, base_oof = run_baselines(store, cfg, mcfg, catalog, inputs=inp, out_dir=out_dir)
 
     # 2. LightGBM objective (+ optional grid)
     winner, lgbm_info = _choose_lgbm(inp, mcfg, catalog)
@@ -489,7 +617,7 @@ def train(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog) -> Tra
                                  outcome=cal.outcome)
 
     # 5. volatility -> sigma_hat
-    vf = vol_frame(inp.features_raw, inp.frame, inp.prices, inp.securities)
+    vf = vol_frame(inp.features_raw, inp.frame, inp.prices, inp.securities, periods=inp.periods, unlock=inp.unlock)
     vol_models: dict[str, Any] = {}
     oof_vol = walk_forward(
         functools.partial(VolModel, mcfg.vol), vf, folds, rules, target=VOL_TARGET,
@@ -547,7 +675,7 @@ def train(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog) -> Tra
         inp.prices, sigma_all.select("security_id", "date", pl.col("sigma_hat").alias("sigma")),
         inp.delist, inp.calendar, horizon, chosen, stale_days=cfg.labels.stale_price_days,
     ).select(*KEYS, "outcome", "exit_ret", "exit_day")
-    bar.write_parquet(out_dir / "barrier_labels.parquet")
+    bar.write_parquet(oof_out / "barrier_labels.parquet")
 
     # 8. hit probabilities: Monte Carlo (per-fold table) and classifier, compared on OOF Brier
     base = _join(_join(oof.select(*KEYS, "fold"), sigma_oof, ["sigma_hat"]), conf, ["q50"])
@@ -608,17 +736,20 @@ def train(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog) -> Tra
     report["folds"] = [{"name": f.name, "first_test": f.test_dates[0], "last_test": f.test_dates[-1],
                         "last_train": f.train_dates[-1]} for f in folds]
     report["fast"] = mcfg.fast
+    report["code_hash"] = code
+    if unlock is not None:  # a retrain: say which rows it saw (absent from a default run's report)
+        report["data_scope"] = {"periods": list(inp.periods), "asof": inp.asof, "through": inp.through}
     report["runtime_s"] = time.time() - started
 
     # outputs
     paths = {
-        "forecast": out_dir / "forecast.parquet",
-        "quantile_raw": out_dir / "quantile_raw.parquet",
-        "sigma_hat": out_dir / "sigma_hat.parquet",
-        "state": out_dir / "train_state.json",
-        "report_json": reports_dir(store) / "train_report.json",
-        "report_md": reports_dir(store) / "train_report.md",
-        "importance": reports_dir(store) / "importance_by_fold.csv",
+        "forecast": oof_out / "forecast.parquet",
+        "quantile_raw": oof_out / "quantile_raw.parquet",
+        "sigma_hat": oof_out / "sigma_hat.parquet",
+        "state": oof_out / "train_state.json",
+        "report_json": rp.reports / "train_report.json",
+        "report_md": rp.reports / "train_report.md",
+        "importance": rp.reports / "importance_by_fold.csv",
     }
     forecast.write_parquet(paths["forecast"])
     oof_q.write_parquet(paths["quantile_raw"])
@@ -627,9 +758,10 @@ def train(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog) -> Tra
         "lgbm_params": dataclasses.asdict(winner), "k_tp": sel.k_tp, "k_sl": sel.k_sl, "verdict": sel.verdict,
         "exit_holdout": sel.holdout,
         "hit_method": method, "recommendation": rec, "folds": fold_names, "dev_end": inp.through,
-        "model_config_hash": config_hash(mcfg.raw), "fast": mcfg.fast,
+        "model_config_hash": model_config_hash(mcfg), "fast": mcfg.fast,
         "effective_config_hash": effective_config_hash(mcfg), "data_fingerprint": data_fingerprint(inp.frame),
-    })
+        "code_hash": code,
+    } | ({} if unlock is None else {"periods": list(inp.periods), "asof": inp.asof}))
     report["extras"]["importance"].write_csv(paths["importance"])
     _write_json(paths["report_json"], report)
     paths["report_md"].write_text(report_markdown(report))
@@ -694,6 +826,10 @@ def evaluate_forecast(
     oos = sel.holdout or {}
     tpsl = {
         "beats_hold": sel.verdict == "exit_orders",
+        # criterion 6 (plan 0, match or beat hold) on the held-out-fold numbers; beats_hold is the label only
+        "k_tp": sel.k_tp, "k_sl": sel.k_sl,
+        "sharpe": oos.get("sharpe"), "hold_sharpe": oos.get("hold_sharpe"),
+        "max_dd": oos.get("max_dd"), "hold_max_dd": oos.get("hold_max_dd"),
         "p_gap": hc["gap"],
         "p_gap_class": hc["worst"],
         "p_tested": hc["tested"],
@@ -912,9 +1048,13 @@ class FinalModels:
     model_columns: list[str]
     meta: dict = field(default_factory=dict)
     min_cross_section: int = 1   # score refuses a date with fewer rows (a partial universe)
+    b2: Any | None = None            # FactorComposite (None: the ensemble's composite member, if any)
+    isotonic_b2: Any | None = None   # isotonic map of the B2 per-date percentile (None: b2_prob = 0.5)
 
 
 FINAL_FILES = ("ensemble", "vol", "quantile", "isotonic", "hit_table", "hit_classifier")
+# written by fit_final since Phase 7 (metadata.json key "b2"); a final dir without them still loads
+B2_FINAL_FILES = ("b2", "isotonic_b2")
 
 
 class _Recording:
@@ -951,20 +1091,30 @@ def min_cross_section(frame: pl.DataFrame, mcfg: ModelConfig) -> int:
     return max(mcfg.ensemble.ic_min_n, smallest // 2)
 
 
-def fit_final(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, through: dt.date | None = None
-              ) -> Path:
+def fit_final(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, through: dt.date | None = None,
+              periods: Sequence[str] = ("dev",), unlock: HoldoutToken | None = None,
+              out_dir: Path | str | None = None) -> Path:
     """Refit everything on all dev rows dated <= `through` (default dev_end) -> models/final/.
     Needs the train outputs (winner params, chosen pair and method, OOF predictions).
 
     Written atomically: every artifact goes to models/final.tmp-<run_id>/, which replaces models/final/
     only after metadata.json is written; a failure leaves the previous models/final/ untouched. Every
-    sidecar and metadata.json carry the same run_id, which load_final checks."""
-    state_path = oof_dir(store) / "train_state.json"
+    sidecar and metadata.json carry the same run_id, which load_final checks.
+
+    Retrain keywords (defaults = today's run): `through` / `periods` / `unlock` as in `train` (with a
+    HoldoutToken, `through` is the as-of date); `out_dir` reads the train outputs from <out_dir>/oof and
+    writes <out_dir>/final instead of data/models/oof -> data/models/final (`run_paths`)."""
+    refuse_live_after_holdout(store, out_dir, "fit-final")
+    rp = run_paths(store, out_dir)
+    state_path = rp.oof / "train_state.json"
     if not state_path.exists():
         raise FileNotFoundError(f"{state_path} missing: run `ltforecast train` first")
     state = json.loads(state_path.read_text())
-    check_train_state(state, mcfg, cfg.dates.dev_end if through is None else through)
-    inp = load_inputs(store, cfg, mcfg, catalog, through=through)
+    if unlock is None:
+        check_train_state(state, mcfg, cfg.dates.dev_end if through is None else through)
+    inp = load_inputs(store, cfg, mcfg, catalog, through=through, periods=periods, unlock=unlock)
+    if unlock is not None:  # the as-of date maps to the last matured prediction date only now
+        check_train_state(state, mcfg, inp.through)
     through = inp.through
     fp, stored = data_fingerprint(inp.frame), state.get("data_fingerprint") or {}
     changed = [d for d, v in fp.items() if stored.get(d) != v]
@@ -973,14 +1123,14 @@ def fit_final(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *,
                          "re-run `ltforecast train`")
     # every artifact goes to a fresh sibling directory that replaces models/final/ only once metadata.json
     # is written, so a failed refit never leaves new pickles beside an old metadata.json
-    live = final_dir(store)
+    live = rp.final
     run_id = uuid.uuid4().hex
     out = live.with_name(f"{live.name}.tmp-{run_id}")
     for stale in live.parent.glob(f"{live.name}.tmp-*") if live.parent.exists() else ():
         shutil.rmtree(stale, ignore_errors=True)
     out.mkdir(parents=True)
     try:
-        _fit_final_into(out, run_id, store, cfg, mcfg, catalog, state, inp)
+        _fit_final_into(out, run_id, store, cfg, mcfg, catalog, state, inp, rp.oof, fingerprint=fp)
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)
         raise
@@ -998,17 +1148,19 @@ def fit_final(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *,
 
 
 def _fit_final_into(out: Path, run_id: str, store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog,
-                    state: dict, inp: Inputs) -> None:
-    """The body of fit_final, writing every artifact into `out` (metadata.json last)."""
+                    state: dict, inp: Inputs, odir: Path, *, fingerprint: dict[str, str]) -> None:
+    """The body of fit_final, writing every artifact into `out` (metadata.json last). `odir` holds the
+    train outputs (forecast.parquet, quantile_raw.parquet, b2_composite.parquet)."""
     from ltforecast.calibrate import fit_isotonic, latest_conformal_offset
     from ltforecast.hitprob import HitClassifier
     from ltforecast.levels import barrier_labels
+    from ltforecast.models.baselines import FactorComposite
     from ltforecast.models.io import save_model
     from ltforecast.models.lgbm import LGBMParams
     from ltforecast.models.quantile import QuantileModel
     from ltforecast.models.vol import LVOL_COLS, VolModel, vol_frame
 
-    through, odir = inp.through, oof_dir(store)
+    through = inp.through
     rules, cols, cal = mcfg.validation, catalog.model_columns(), mcfg.calibration
     barriers = cfg.labels.barriers
     horizon = cfg.labels.horizons[barriers.horizon]
@@ -1021,7 +1173,7 @@ def _fit_final_into(out: Path, run_id: str, store: Store, cfg: Config, mcfg: Mod
     save_model(ens, out / "ensemble.pkl", common | m | {
         "params": winner, "seeds": mcfg.lgbm.seeds, "weights": ens.weights_})
 
-    vf = vol_frame(inp.features_raw, inp.frame, inp.prices, inp.securities)
+    vf = vol_frame(inp.features_raw, inp.frame, inp.prices, inp.securities, periods=inp.periods, unlock=inp.unlock)
     vol, m = fit_all_recorded(functools.partial(VolModel, mcfg.vol), vf, rules, target=VOL_TARGET)
     save_model(vol, out / "vol.pkl", common | m | {"params": mcfg.vol})
 
@@ -1038,6 +1190,15 @@ def _fit_final_into(out: Path, run_id: str, store: Store, cfg: Config, mcfg: Mod
                        outcome=cal.outcome)
     save_model(iso, out / "isotonic.pkl", common | {"calibrated": iso is not None, "fit_rows": 0 if iso is None else iso.n_obs,
                                                      "fit_date_max": forecast["date"].max()})
+    # B2 (plan 9: deployed when the ensemble does not beat it): the composite needs no fit; its P(beat)
+    # map is fitted exactly like the ensemble's, on the walk-forward B2 OOF rows dated <= through
+    save_model(FactorComposite(catalog), out / "b2.pkl", common | {"model": B2})
+    b2_oof = pl.read_parquet(odir / f"{B2}.parquet").filter(pl.col("date") <= through)
+    iso_b2 = fit_isotonic(b2_oof, labels, before=end, min_rows=cal.min_rows, min_dates=cal.min_dates,
+                          outcome=cal.outcome)
+    save_model(iso_b2, out / "isotonic_b2.pkl", common | {
+        "calibrated": iso_b2 is not None, "fit_rows": 0 if iso_b2 is None else iso_b2.n_obs,
+        "fit_date_max": b2_oof["date"].max()})
     q_raw = pl.read_parquet(odir / "quantile_raw.parquet").filter(pl.col("date") <= through)
     offset, ok = latest_conformal_offset(q_raw, labels, before=end, alpha=cal.alpha,
                                          window_months=cal.window_months, min_rows=cal.min_rows,
@@ -1062,11 +1223,12 @@ def _fit_final_into(out: Path, run_id: str, store: Store, cfg: Config, mcfg: Mod
     meta = {
         "run_id": run_id,
         "git_commit": git_state()[0],
+        "code_hash": code_hash(),
         "created_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "trained_through": through,
         "dev_end": cfg.dates.dev_end,
         "feature_columns": cols,
-        "model_config_hash": config_hash(mcfg.raw),
+        "model_config_hash": model_config_hash(mcfg),
         "effective_config_hash": effective_config_hash(mcfg),
         "fast": mcfg.fast,
         "effective": {"lgbm_params": winner, "seeds": mcfg.lgbm.seeds, "vol": mcfg.vol, "quantile": mcfg.quantile,
@@ -1082,8 +1244,11 @@ def _fit_final_into(out: Path, run_id: str, store: Store, cfg: Config, mcfg: Mod
         "market_return": mcfg.levels.market_return,
         "conformal_offset": offset, "conformal_ok": ok,
         "recommendation": state.get("recommendation"),
-        "fit_date_max": max(inp.frame["date"].max(), forecast["date"].max()),
-    }
+        "fit_date_max": max(inp.frame["date"].max(), forecast["date"].max(), b2_oof["date"].max()),
+        "b2": {"files": list(B2_FINAL_FILES), "calibrated": iso_b2 is not None},
+        "data_fingerprint": fingerprint,
+        "periods": list(inp.periods),
+    } | ({} if inp.asof is None else {"asof": inp.asof})
     _write_json(out / "metadata.json", meta)
 
 
@@ -1099,8 +1264,10 @@ def load_final(path: Path | str) -> FinalModels:
     if not meta.get("run_id"):
         raise ValueError(f"{path}/metadata.json has no run_id (written by an older fit-final): re-run `ltforecast fit-final`")
     want = {"run_id": meta["run_id"], "trained_through": meta["trained_through"], "columns": meta["feature_columns"]}
-    objs = {}
-    for name in FINAL_FILES:
+    objs: dict[str, Any] = {}
+    # the B2 files are required once metadata.json lists them; an older final dir has neither
+    b2_names = [n for n in B2_FINAL_FILES if meta.get("b2") or (path / f"{n}.pkl").exists()]
+    for name in (*FINAL_FILES, *b2_names):
         objs[name], side = load_model(path / f"{name}.pkl")
         bad = sorted(k for k, v in want.items() if side.get(k) != v)
         if bad:
@@ -1119,6 +1286,35 @@ def load_final(path: Path | str) -> FinalModels:
         market_return=float(meta["market_return"]), trained_through=dt.date.fromisoformat(meta["trained_through"]),
         model_columns=list(meta["feature_columns"]), meta=meta,
         min_cross_section=int(meta.get("min_cross_section", 1)),
+        b2=objs.get("b2"), isotonic_b2=objs.get("isotonic_b2"),
+    )
+
+
+def b2_model(models: FinalModels) -> Any | None:
+    """The B2 factor composite of `models`: the fitted `b2`, else the ensemble's composite member, else None."""
+    if models.b2 is not None:
+        return models.b2
+    members = getattr(models.ensemble, "members_", None)
+    return members.get("composite") if isinstance(members, dict) else None
+
+
+def _b2_columns(models: FinalModels, x: pl.DataFrame) -> pl.DataFrame:
+    """B2_SCORE_COLS for every row of `x` (the full cross-sections, sorted by date, security_id)."""
+    model = b2_model(models)
+    if model is None:
+        return pl.DataFrame({
+            "b2_score": pl.Series([None] * x.height, dtype=pl.Float64),
+            "b2_rank_pct": pl.Series([None] * x.height, dtype=pl.Float64),
+            "b2_prob": pl.Series(np.full(x.height, 0.5), dtype=pl.Float64),
+            "b2_prob_calibrated": pl.Series(np.zeros(x.height, dtype=bool), dtype=pl.Boolean),
+        })
+    b2 = x.select("date").with_columns(pl.Series("b2_score", model.predict(x), dtype=pl.Float64)) \
+        .with_columns(rank_pct("b2_score").alias("b2_rank_pct"))
+    iso = models.isotonic_b2
+    prob = np.full(x.height, 0.5) if iso is None else iso.predict(b2["b2_rank_pct"].to_numpy())
+    return b2.select("b2_score", "b2_rank_pct").with_columns(
+        pl.Series("b2_prob", prob, dtype=pl.Float64),
+        pl.Series("b2_prob_calibrated", np.full(x.height, iso is not None), dtype=pl.Boolean),
     )
 
 
@@ -1136,7 +1332,7 @@ def score(
     `security_ids`).
 
     `features` must hold the COMPLETE universe cross-section of every scored date: pred, rank_pct and
-    prob are ranks within a date. They are computed on all rows of the date, and only then is the output
+    prob (and b2_rank_pct / b2_prob) are ranks within a date. They are computed on all rows of the date, and only then is the output
     cut to `security_ids` (a ticker report passes the full month and `security_ids=[id]`). A date with
     fewer than `models.min_cross_section` rows raises instead of returning ranks against a partial set.
 
@@ -1144,6 +1340,10 @@ def score(
     of `features_raw`, adj_close of `prices` dated <= the date (trailing vol), and sectors. Label
     columns are never read (a `features` frame that carries them is cut to the model columns first).
     Scoring dates <= trained_through is allowed (reports); each row records trained_through.
+
+    B2 columns (B2_SCORE_COLS): b2_score = the factor composite (`models.b2`, else the ensemble's
+    composite member; null when neither exists), b2_rank_pct = its per-date percentile, b2_prob =
+    `models.isotonic_b2` of b2_rank_pct (0.5 and b2_prob_calibrated False without a map or a score).
     """
     from ltforecast.hitprob import combine
     from ltforecast.models.vol import LVOL_COLS, RAW_COLS, vol_inputs
@@ -1154,7 +1354,8 @@ def score(
         x = x.filter(pl.col("date").is_in(list(dates)))
     x = x.sort(*KEYS)
     empty = pl.DataFrame(schema={c: pl.Float64 for c in SCORE_COLS} | {
-        "date": pl.Date, "security_id": pl.Int64, "prob_calibrated": pl.Boolean, "trained_through": pl.Date})
+        "date": pl.Date, "security_id": pl.Int64, "prob_calibrated": pl.Boolean, "trained_through": pl.Date,
+        "b2_prob_calibrated": pl.Boolean})
     if x.is_empty():
         return empty
     sizes = x.group_by("date").len().filter(pl.col("len") < models.min_cross_section).sort("date")
@@ -1174,6 +1375,7 @@ def score(
     else:
         prob, ok = np.full(out.height, 0.5), False
     out = out.with_columns(pl.Series("prob", prob, dtype=pl.Float64), pl.lit(ok).alias("prob_calibrated"))
+    out = out.hstack(_b2_columns(models, x))
     if security_ids is not None:
         keep = pl.col("security_id").is_in(list(security_ids))
         x, out = x.filter(keep), out.filter(keep)

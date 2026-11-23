@@ -9,6 +9,12 @@ params dataclass, an unknown key raises. Any other top-level key is a typo and r
 `fast`: overrides of the model sections for small runs (`--fast`: fewer seeds, no tuning grid, fewer
 Monte Carlo paths). They are validated on every load and applied only with `fast=True`; they can never
 touch validation, metrics, criteria or costs, so a fast run uses the same folds, purge and thresholds.
+
+Phases 7-10 sections (robustness, production, monitor): PRE-SET thresholds, fixed before anything was
+run and never tuned. Optional (a missing key takes the dataclass default, which equals the shipped
+yaml), an unknown key raises, and `fast` cannot override them. They fit no model, so they are left out
+of the model-config hashes (`model_fit_raw`): editing a monitor threshold does not invalidate the
+trained models.
 """
 
 from __future__ import annotations
@@ -34,9 +40,13 @@ DEFAULT_MODEL_CONFIG = REPO_ROOT / "config" / "model.yaml"
 MODEL_SECTIONS = (
     "baselines", "lgbm", "ensemble", "vol", "quantile", "calibration", "levels", "hit_classifier",
 )
+# Phases 7-10: thresholds of the robustness tests, the holdout / retrain rules and live monitoring
+NON_MODEL_SECTIONS = ("robustness", "production", "monitor")
 # Top-level sections the loader understands. A later phase that adds a section adds its key here
 # (and a dataclass); anything else in the file is a typo and raises.
-KNOWN_KEYS = frozenset({"validation", "metrics", "criteria", "costs_bps", "experiments_dir", "fast", *MODEL_SECTIONS})
+KNOWN_KEYS = frozenset({
+    "validation", "metrics", "criteria", "costs_bps", "experiments_dir", "fast", *MODEL_SECTIONS, *NON_MODEL_SECTIONS,
+})
 
 
 @dataclass(frozen=True)
@@ -138,6 +148,87 @@ class HitClassifierSettings:
 
 
 @dataclass(frozen=True)
+class RobustnessParams:
+    """Phase 7 (plan 7) pass thresholds. Pre-set, never tuned.
+
+    sub_periods: calendar-year ranges [first, last] whose IC must each be > 0 (test 1);
+    optional_sub_periods: tested only when the OOF covers them, else not_run (2008-09: first test year
+    2010); max_sector_share: largest share of the decile spread one sector may carry (test 3);
+    min_sector_names: a date x sector group needs this many names for the sector-neutral benchmark,
+    else the date mean (test 7); max_ablation_drop: dropping one feature family may cost at most this
+    share of the all-features IC (test 4); max_shuffled_ic / max_shuffled_tstat: the shuffled-label IC
+    passes when |mean| < max_shuffled_ic OR |NW t| < max_shuffled_tstat (test 5); permutation_seed:
+    fixed seed of the shuffle; portfolio_top_fraction: the annually rebalanced portfolio holds this top
+    share by rank (test 8); max_annual_turnover: its mean one-way annual turnover cap (test 8);
+    crash_years: calendar years removed in the TP/SL regime test (test 10); gap_risk_cost_multiplier:
+    cost multiple of the gap-risk re-run (test 11); max_neighbour_sharpe_gap: largest mean net Sharpe
+    gap of a +-1 grid step neighbour pair (test 12); min_ic_names: names a date (or a date x size tercile,
+    or a date without one sector) needs for its IC to count in tests 1-3."""
+
+    sub_periods: tuple[tuple[int, int], ...] = ((2010, 2014), (2015, 2019), (2020, 2021))
+    optional_sub_periods: tuple[tuple[int, int], ...] = ((2008, 2009),)
+    max_sector_share: float = 0.40
+    min_sector_names: int = 5
+    max_ablation_drop: float = 0.5
+    max_shuffled_ic: float = 0.01
+    max_shuffled_tstat: float = 2.0
+    permutation_seed: int = 0
+    portfolio_top_fraction: float = 0.20
+    max_annual_turnover: float = 0.8
+    crash_years: tuple[int, ...] = (2008, 2020)
+    gap_risk_cost_multiplier: float = 2.0
+    max_neighbour_sharpe_gap: float = 0.15
+    min_ic_names: int = 10
+
+
+@dataclass(frozen=True)
+class ProductionParams:
+    """Phases 9-10 rules. Pre-set, never tuned.
+
+    holdout_min_label_coverage: share of holdout universe rows whose 12m label must have matured
+    before the one-time holdout evaluation may run; holdout_min_tstat: Newey-West t the go/no-go tests
+    need (ensemble vs B2 paired IC, B2-deploy test vs B0); retrain_ic_tolerance: a retrain candidate is
+    promoted only if its mean IC >= incumbent mean IC - this, on the common test dates (and it passes
+    at least as many criteria); report_top_n: names listed at the top and bottom of the monthly report."""
+
+    holdout_min_label_coverage: float = 0.95
+    holdout_min_tstat: float = 2.0
+    retrain_ic_tolerance: float = 0.005
+    report_top_n: int = 20
+
+
+@dataclass(frozen=True)
+class MonitorParams:
+    """Phase 10 live monitoring (plan 10). Pre-set, never tuned. Calibration-drift coverage uses
+    criteria.coverage_range.
+
+    rolling_months: prediction months in every rolling live statistic; nw_lags_3m / nw_lags_6m:
+    Newey-West lags of the live 3m / 6m IC t-stat; psi_bins: reference-decile bins of the PSI;
+    psi_alert: alert when a feature's PSI exceeds it; universe_change_alert: alert when the universe
+    count changes by more than this share vs the previous month-end; nonnull_change_alert: alert when a
+    feature's non-null rate moves more than this (absolute, 0.10 = 10 points) vs its trailing
+    nonnull_trailing_months mean; tpsl_drift_alert: alert when realized tp-first / sl-first rates miss
+    the mean predicted p_tp / p_sl by more than this; stop_cluster_multiple: a calendar month whose
+    stop-hit share exceeds this multiple of its trailing average is a stop cluster; kill switch: the
+    rolling live 3m IC mean below kill_switch_max_mean_ic with NW t below kill_switch_tstat, over at
+    least kill_switch_min_months matured months, falls back to B2."""
+
+    rolling_months: int = 12
+    nw_lags_3m: int = 3
+    nw_lags_6m: int = 6
+    psi_bins: int = 10
+    psi_alert: float = 0.25
+    universe_change_alert: float = 0.10
+    nonnull_change_alert: float = 0.10
+    nonnull_trailing_months: int = 12
+    tpsl_drift_alert: float = 0.10
+    stop_cluster_multiple: float = 3.0
+    kill_switch_max_mean_ic: float = 0.0
+    kill_switch_tstat: float = -2.0
+    kill_switch_min_months: int = 12
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     validation: ValidationRules
     metrics: MetricRules
@@ -154,6 +245,15 @@ class ModelConfig:
     hit_classifier: HitClassifierSettings
     raw: dict = field(repr=False, default_factory=dict)
     fast: bool = False
+    robustness: RobustnessParams = field(default_factory=RobustnessParams)
+    production: ProductionParams = field(default_factory=ProductionParams)
+    monitor: MonitorParams = field(default_factory=MonitorParams)
+
+
+def model_fit_raw(raw: dict) -> dict:
+    """`raw` without the NON_MODEL_SECTIONS: the part of model.yaml that changes fitted models (hashed
+    by pipeline.model_config_hash / effective_config_hash)."""
+    return {k: v for k, v in raw.items() if k not in NON_MODEL_SECTIONS}
 
 
 def _section(raw: dict, name: str, cls: type) -> dict:
@@ -266,6 +366,56 @@ def _model_sections(raw: dict) -> dict[str, Any]:
     }
 
 
+def _year_ranges(v: Any, name: str) -> tuple[tuple[int, int], ...]:
+    if not isinstance(v, (list, tuple)):
+        raise ValueError(f"model config: robustness.{name} must be a list of [first_year, last_year]")
+    out = []
+    for p in v:
+        if not isinstance(p, (list, tuple)) or len(p) != 2 or any(type(y) is not int for y in p) or p[0] > p[1]:
+            raise ValueError(f"model config: robustness.{name} entries must be [first_year, last_year], got {p!r}")
+        out.append((int(p[0]), int(p[1])))
+    return tuple(out)
+
+
+def _share(x: float, name: str, *, open_low: bool = True) -> None:
+    if not ((0.0 < x if open_low else 0.0 <= x) and x <= 1.0):
+        raise ValueError(f"model config: {name} must be in {'(0' if open_low else '[0'}, 1], got {x}")
+
+
+def _phase_sections(raw: dict) -> dict[str, Any]:
+    """robustness / production / monitor (Phases 7-10), validated."""
+    r = _optional(raw, "robustness", _fields(RobustnessParams))
+    periods = {k: _year_ranges(r.pop(k), k) for k in ("sub_periods", "optional_sub_periods") if k in r}
+    rob = dataclasses.replace(_build(RobustnessParams, r), **periods)
+    if not rob.sub_periods:
+        raise ValueError("model config: robustness.sub_periods must name at least one period")
+    for k in ("max_sector_share", "max_ablation_drop", "portfolio_top_fraction", "max_annual_turnover"):
+        _share(getattr(rob, k), f"robustness.{k}")
+    if rob.min_ic_names < 2:
+        raise ValueError(f"model config: robustness.min_ic_names must be >= 2, got {rob.min_ic_names}")
+    if rob.min_sector_names < 1 or rob.max_shuffled_ic <= 0 or rob.max_shuffled_tstat <= 0:
+        raise ValueError("model config: robustness needs min_sector_names >= 1, max_shuffled_ic > 0, max_shuffled_tstat > 0")
+    if rob.gap_risk_cost_multiplier < 1 or rob.max_neighbour_sharpe_gap <= 0:
+        raise ValueError("model config: robustness needs gap_risk_cost_multiplier >= 1, max_neighbour_sharpe_gap > 0")
+    if any(type(y) is not int for y in rob.crash_years):
+        raise ValueError("model config: robustness.crash_years must be whole years")
+
+    prod = _build(ProductionParams, _optional(raw, "production", _fields(ProductionParams)))
+    _share(prod.holdout_min_label_coverage, "production.holdout_min_label_coverage")
+    if prod.holdout_min_tstat <= 0 or prod.retrain_ic_tolerance < 0 or prod.report_top_n < 1:
+        raise ValueError("model config: production needs holdout_min_tstat > 0, retrain_ic_tolerance >= 0, report_top_n >= 1")
+
+    mon = _build(MonitorParams, _optional(raw, "monitor", _fields(MonitorParams)))
+    if min(mon.rolling_months, mon.nw_lags_3m, mon.nw_lags_6m, mon.nonnull_trailing_months,
+           mon.kill_switch_min_months) < 1 or mon.psi_bins < 2:
+        raise ValueError("model config: monitor month counts and lags must be >= 1, psi_bins >= 2")
+    for k in ("universe_change_alert", "nonnull_change_alert", "tpsl_drift_alert"):
+        _share(getattr(mon, k), f"monitor.{k}")
+    if mon.psi_alert <= 0 or mon.stop_cluster_multiple <= 1 or mon.kill_switch_tstat >= 0:
+        raise ValueError("model config: monitor needs psi_alert > 0, stop_cluster_multiple > 1, kill_switch_tstat < 0")
+    return {"robustness": rob, "production": prod, "monitor": mon}
+
+
 def _with_fast(raw: dict) -> dict:
     """`raw` with the `fast` overrides merged into the model sections (key by key)."""
     fast = raw.get("fast") or {}
@@ -325,4 +475,5 @@ def load_model_config(path: Path | str = DEFAULT_MODEL_CONFIG, *, fast: bool = F
         **sections,
         raw=raw,
         fast=fast,
+        **_phase_sections(raw),
     )

@@ -74,3 +74,29 @@ def test_replace_synthetic_clears_the_raw_set_and_force_overrides_the_vendor_gua
     assert not synthetic.raw_is_synthetic(store)
     assert invoke(config, *args, "--force").exit_code == 0
     assert json.loads(synthetic.marker_path(store).read_text()) == PARAMS
+
+
+def test_holdout_cli_passes_allow_fast_and_explains_a_refusal_only_when_true(built, monkeypatch):
+    from ltforecast import holdout as H
+
+    config, store, _ = built
+    seen = []
+
+    def refuse(*a, **k):
+        seen.append(k["allow_fast"])
+        raise H.HoldoutAlreadyEvaluated("the experiment log shows this holdout was already opened elsewhere")
+
+    monkeypatch.setattr(H, "evaluate_holdout", refuse)
+    flag = "--i-understand-this-runs-once"
+    r = invoke(config, "holdout", flag, "--fast", "--allow-fast-on-real-data")
+    assert r.exit_code == 1 and seen == [True]
+    # refused by the repository-level log, no marker here: no "an earlier run ... did not finish" claim
+    assert "already opened elsewhere" in r.output and "did not finish" not in r.output
+    r = invoke(config, "holdout", flag)
+    assert r.exit_code == 1 and seen == [True, False]
+    H.opened_path(store).parent.mkdir(parents=True, exist_ok=True)
+    H.opened_path(store).write_text("{}")
+    try:
+        assert "did not finish" in invoke(config, "holdout", flag).output
+    finally:
+        H.opened_path(store).unlink()

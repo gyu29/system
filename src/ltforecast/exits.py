@@ -214,13 +214,50 @@ def _time_exit(paths: Paths) -> Exit:
     return last, ret
 
 
-def _combine(tp: Exit, sl: Exit, time: Exit) -> Exit:
-    """Earliest of the two barrier hits (index, fill ratio); neither -> the time exit. As barrier_labels."""
+def _combine(tp: Exit, sl: Exit, time: Exit, sl_exit_idx: np.ndarray | None = None) -> Exit:
+    """Earliest of the two barrier hits (index, fill ratio); neither -> the time exit. As barrier_labels.
+
+    Which barrier wins is decided on the TRIGGER indices (the closes beyond the levels). `sl_exit_idx`
+    (optional, (n,)) is the day index the stop is actually filled on when it differs from its trigger
+    (`stop_fill="next_open"`); None = filled on the trigger day."""
     (tp_i, tp_fill), (sl_i, sl_fill), (last, time_ret) = tp, sl, time
     is_tp, is_sl = tp_i < sl_i, sl_i < tp_i
-    day = np.where(is_tp, tp_i, np.where(is_sl, sl_i, last)) + 1
+    sl_day = sl_i if sl_exit_idx is None else sl_exit_idx
+    day = np.where(is_tp, tp_i, np.where(is_sl, sl_day, last)) + 1
     ret = np.where(is_tp, tp_fill, np.where(is_sl, sl_fill, time_ret)) - 1
     return day.astype(np.int64), ret.astype(np.float64)
+
+
+STOP_FILLS = ("level", "next_open")
+
+
+def _stop_at_next_open(paths: Paths, sl: Exit) -> tuple[Exit, np.ndarray]:
+    """A stop triggered on day index i (close beyond the level) filled at the open of the NEXT trading
+    day with a price inside the window (the gap-risk variant, plan 7). When no later open exists in
+    the window (trigger on the last day, or the prices end), the fill is the trigger day's close.
+
+    Returns ((trigger index, fill ratio), fill day index); rows without a stop hit keep (h, NaN) and
+    fill index h."""
+    sl_i, sl_fill = sl
+    n, h = paths.close.shape
+    fill = np.array(sl_fill, dtype=np.float64, copy=True)
+    fill_idx = np.array(sl_i, dtype=np.int64, copy=True)
+    rows = np.flatnonzero(sl_i < h)
+    if rows.size:
+        i = sl_i[rows]
+        later = ~np.isnan(paths.open[rows]) & (np.arange(h)[None, :] > i[:, None])
+        has = later.any(axis=1)
+        j = np.where(has, later.argmax(axis=1), i)
+        nxt = paths.open[rows, j].astype(np.float64)
+        trig = paths.close[rows, i].astype(np.float64)
+        fill[rows] = np.where(has, nxt, trig)
+        fill_idx[rows] = j
+    return (sl_i, fill), fill_idx
+
+
+def _check_stop_fill(stop_fill: str) -> None:
+    if stop_fill not in STOP_FILLS:
+        raise ValueError(f"stop_fill must be one of {STOP_FILLS}, got {stop_fill!r}")
 
 
 def _levels(paths: Paths, ratio, side: str) -> Exit:
@@ -239,10 +276,24 @@ def hold(paths: Paths) -> Exit:
     return (last + 1).astype(np.int64), ret - 1
 
 
-def fixed(paths: Paths, tp_ratio=None, sl_ratio=None) -> Exit:
+def fixed(paths: Paths, tp_ratio=None, sl_ratio=None, *, stop_fill: str = "level") -> Exit:
     """Fixed take-profit / stop-loss at `tp_ratio` / `sl_ratio` x entry (scalars or (n,) arrays from
-    `levels.level_ratio`; None = no barrier). Same outcomes as `levels.barrier_labels`."""
-    return _combine(_levels(paths, tp_ratio, "tp"), _levels(paths, sl_ratio, "sl"), _time_exit(paths))
+    `levels.level_ratio`; None = no barrier). Same outcomes as `levels.barrier_labels`.
+
+    stop_fill: "level" (default) = a stop fills at its level, or at the trigger day's open when that
+    day gapped through it (the `levels` gap rule); "next_open" = every stop triggered by a close fills
+    at the next trading day's open, exit day one later (see `_stop_at_next_open`). Which barrier was
+    hit first is decided on trigger days either way, so with no stop hit both give identical exits."""
+    _check_stop_fill(stop_fill)
+    return _fixed_from(paths, _levels(paths, tp_ratio, "tp"), _levels(paths, sl_ratio, "sl"), _time_exit(paths),
+                       stop_fill)
+
+
+def _fixed_from(paths: Paths, tp: Exit, sl: Exit, time: Exit, stop_fill: str) -> Exit:
+    if stop_fill == "level":
+        return _combine(tp, sl, time)
+    sl2, fill_idx = _stop_at_next_open(paths, sl)
+    return _combine(tp, sl2, time, fill_idx)
 
 
 def trailing(paths: Paths, trail_dist) -> Exit:
@@ -514,6 +565,7 @@ def select_pair(
     exp_dir: str | Path | None = None,
     verdict_min_tstat: float = VERDICT_MIN_TSTAT,
     verdict_lags: int = VERDICT_NW_LAGS,
+    stop_fill: str = "level",
 ) -> ExitSelection:
     """Choose one global (k_tp, k_sl) pair on dev walk-forward folds (plan 6.5).
 
@@ -527,8 +579,11 @@ def select_pair(
     hold), because the in-sample best of 24 noisy pairs beats hold almost always under the null.
     Trailing stops (k_trail, distance from `trail_distance`) and the signal exit (`signal_days`, from
     `signal_exit_days`) are evaluated and reported as variants only. With `exp_dir` the trials are
-    logged to the experiment log.
+    logged to the experiment log. `stop_fill` is passed to the fixed-level rule (see `fixed`; the
+    default "level" is the selection rule; "next_open" is the plan-7 gap-risk variant); it does not
+    change hold or the trailing / signal variants.
     """
+    _check_stop_fill(stop_fill)
     ent = paths.entries
     for c in ("fold", "sigma"):
         if c not in ent.columns:
@@ -547,13 +602,19 @@ def select_pair(
 
     tp = {k: _levels(paths, level_ratio(sigma, k, rules.tp_bounds, "tp"), "tp") for k in rules.k_tp}
     sl = {k: _levels(paths, level_ratio(sigma, k, rules.sl_bounds, "sl"), "sl") for k in rules.k_sl}
+    # fill day of each stop: its trigger day ("level") or the next open ("next_open")
+    sl_fill_idx: dict = {k: None for k in sl}
+    if stop_fill == "next_open":
+        for k in list(sl):
+            sl[k], sl_fill_idx[k] = _stop_at_next_open(paths, sl[k])
     pairs = [(a, b) for a in rules.k_tp for b in rules.k_sl]
     none_tp, none_sl = _levels(paths, None, "tp"), _levels(paths, None, "sl")
     hold_res = evaluate(_combine(none_tp, none_sl, time))
 
     rows, diffs = [], {}
     for a, b in dict.fromkeys([(None, None), *pairs]):
-        res = hold_res if (a, b) == (None, None) else evaluate(_combine(tp.get(a, none_tp), sl.get(b, none_sl), time))
+        res = hold_res if (a, b) == (None, None) else evaluate(
+            _combine(tp.get(a, none_tp), sl.get(b, none_sl), time, sl_fill_idx.get(b)))
         rows += [{"k_tp": a, "k_sl": b, "fold": f, "sharpe": s, "max_dd": m} for f, (s, m, _) in res.items()]
         diffs |= {(a, b, f): _diff(r, hold_res[f][2]) for f, (_, _, r) in res.items()}
     schema = {"k_tp": pl.Float64, "k_sl": pl.Float64, "fold": pl.String, "sharpe": pl.Float64, "max_dd": pl.Float64}
@@ -608,7 +669,8 @@ def select_pair(
             {"k_tp": list(rules.k_tp), "k_sl": list(rules.k_sl), "tp_bounds": list(rules.tp_bounds),
              "sl_bounds": list(rules.sl_bounds), "k_trail": list(k_trail), "signal": signal_days is not None,
              "signal_threshold": signal_threshold, "cost": cost, "horizon": paths.horizon,
-             "verdict_min_tstat": verdict_min_tstat, "verdict_lags": verdict_lags},
+             "verdict_min_tstat": verdict_min_tstat, "verdict_lags": verdict_lags}
+            | ({} if stop_fill == "level" else {"stop_fill": stop_fill}),
             {"k_tp": k_tp, "k_sl": k_sl, "verdict": verdict, "hold": sel.hold, "summary": summary.to_dicts(),
              "holdout": holdout},
             n_trials=n_trials,

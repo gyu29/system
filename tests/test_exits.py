@@ -584,3 +584,94 @@ def test_a_window_without_any_price_is_stale_in_levels_and_exits_alike():
     lab = barrier_labels(prices, entries, delist, CAL, h, rules, stale_days=3).sort("security_id")
     assert lab["outcome"].to_list() == [None, "time", "time"]
     assert lab["exit_ret"].to_list()[1:] == pytest.approx([-0.4, 0.0])
+
+
+# --------------------------------------------------------------------------------------------- stop_fill (plan 7 gap risk)
+
+
+def test_fixed_stop_fill_next_open_hand_computed():
+    sl = 0.90
+    nan = np.nan
+    close = [[1.00, 0.95, 0.85, 0.90, 0.95],   # stop crossed on day 3 (open 0.93 above the stop)
+             [1.00, 0.80, 0.84, 0.90, 0.95],   # gaps through on day 2 (open 0.82)
+             [1.00, 1.05, 1.10, 1.00, 1.02],   # no stop hit
+             [1.00, 1.00, 1.00, 1.00, 0.85],   # stop crossed on the last day: no next open in the window
+             [1.00, 0.85, nan, 0.90, 0.95]]    # day 3 has no price: the next open is day 4's
+    open_ = np.array(close)
+    open_[0, 2], open_[0, 3] = 0.93, 0.80
+    open_[1, 1], open_[1, 2] = 0.82, 0.86
+    open_[3, 4] = 0.95
+    open_[4, 1], open_[4, 3] = 0.95, 0.88
+    p = mk_paths(close, open_)
+    day, ret = fixed(p, None, sl)
+    # level: the stop level unless the trigger day opened beyond it (then that open)
+    assert day.tolist() == [3, 2, 5, 5, 2]
+    np.testing.assert_allclose(ret, [-0.10, -0.18, 0.02, -0.10, -0.10])
+    day, ret = fixed(p, None, sl, stop_fill="next_open")
+    # next_open: the open of the next day with a price; none left in the window -> the trigger close
+    assert day.tolist() == [4, 3, 5, 5, 4]
+    np.testing.assert_allclose(ret, [-0.20, -0.14, 0.02, -0.15, -0.12])
+
+
+def test_fixed_next_open_decides_the_first_barrier_on_trigger_days():
+    # stop triggered on day 2 (close 0.85); day 3 would cross the take profit, but the stop came first
+    close = [[1.00, 0.85, 1.30, 1.30, 1.30],
+             [1.00, 1.30, 0.85, 0.85, 0.85]]   # take profit first: identical under both fills
+    p = mk_paths(close)
+    day, ret = fixed(p, 1.2, 0.9, stop_fill="next_open")
+    assert day.tolist() == [3, 2]
+    np.testing.assert_allclose(ret, [0.30, 0.30])  # row 0 fills at day 3's open (= its close here)
+    lvl = fixed(p, 1.2, 0.9)
+    assert lvl[0].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("tp", [None, 1.2])
+def test_fixed_next_open_equals_level_when_no_stop_is_hit(tp):
+    rng = np.random.default_rng(3)
+    close = np.exp(np.cumsum(np.abs(rng.normal(0, 0.02, size=(40, 30))), axis=1))  # only rises
+    open_ = close * np.exp(rng.normal(0, 0.01, size=close.shape))
+    p = mk_paths(close, open_)
+    a, b = fixed(p, tp, 0.8), fixed(p, tp, 0.8, stop_fill="next_open")
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[1], b[1])
+    a, b = fixed(p, tp, None), fixed(p, tp, None, stop_fill="next_open")
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[1], b[1])
+    with pytest.raises(ValueError, match="stop_fill"):
+        fixed(p, tp, 0.8, stop_fill="close")
+
+
+def test_select_pair_stop_fill_next_open():
+    up = [0.80, 0.95, 1.05, 1.10, 1.15]
+    slow = [0.99, 1.02, 1.04, 1.06, 1.12]
+    p = fold_paths([up, slow])
+    a = select_pair(p, SMALL, cost=0.002, k_trail=())
+    b = select_pair(p, SMALL, cost=0.002, k_trail=(), stop_fill="next_open")
+    # pairs without a stop (and hold) are unchanged; pairs with a stop fill at the next open
+    no_stop = pl.col("k_sl").is_null()
+    assert a.table.filter(no_stop).equals(b.table.filter(no_stop))
+    sa = a.table.filter(~no_stop)["sharpe"].to_numpy()
+    sb = b.table.filter(~no_stop)["sharpe"].to_numpy()
+    assert not np.allclose(sa, sb)
+    rising = fold_paths([[1.01, 1.02, 1.04, 1.06, 1.12], slow])  # no stop is ever hit
+    c = select_pair(rising, SMALL, cost=0.002, k_trail=())
+    e = select_pair(rising, SMALL, cost=0.002, k_trail=(), stop_fill="next_open")
+    assert c.table.equals(e.table) and c.verdict == e.verdict and (c.k_tp, c.k_sl) == (e.k_tp, e.k_sl)
+    with pytest.raises(ValueError, match="stop_fill"):
+        select_pair(p, SMALL, cost=0.002, stop_fill="close")
+
+
+def test_next_open_stop_in_the_sleeve_accounting():
+    c = 0.01
+    close = [[0.95, 0.85, 0.80, 0.82, 0.90]]   # stop 0.90 triggered by day 2's close
+    open_ = np.array(close)
+    open_[0, 2] = 0.83                          # day 3 opens at 0.83: the next_open fill
+    p = mk_paths(close, open_)
+    day, ret = fixed(p, None, 0.90, stop_fill="next_open")
+    assert day.tolist() == [3] and ret == pytest.approx([-0.17])
+    out = portfolio_returns(None, p, day, ret, c)
+    k = 1 - c
+    # held through day 2's close, sold at day 3's open (exit cost), cash afterwards
+    v = [1.0, 0.95 * k, 0.85 * k, 0.83 * k * k, 0.83 * k * k, 0.83 * k * k]
+    np.testing.assert_allclose(out["ret"].to_numpy(), [v[i] / v[i - 1] - 1 for i in range(1, 6)], rtol=1e-12)
+    assert out["date"].to_list() == list(CAL[1:6])

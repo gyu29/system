@@ -474,7 +474,11 @@ def check_criteria(
                      a Newey-West t-stat >= criteria.min_ic_tstat;
     coverage         `interval_coverage` of the 10-90% range, for criterion 4;
     calibration_gap  `max_calibration_gap` of P(beat market), for criterion 5;
-    tpsl             criterion 6: {"beats_hold": the exits verdict is "exit_orders", i.e. out of sample
+    tpsl             criterion 6. Match-or-beat form (plan 0; what `pipeline.evaluate_forecast` passes): the
+                     dict carries "k_tp", "k_sl" and the held-out-fold "sharpe", "hold_sharpe", "max_dd",
+                     "hold_max_dd" -> judged by `judge_tpsl` with "p_gap" / "p_applicable" below;
+                     "beats_hold" then only sets the EXIT ORDERS / RISK REFERENCE label in the detail.
+                     Legacy form (without those keys): {"beats_hold": the exits verdict is "exit_orders", i.e. out of sample
                      (pair picked on the other folds, scored on each held-out fold) the pair beats
                      plain holding on mean net Sharpe, is no worse on mean max drawdown, and the
                      Newey-West t of the daily difference is >= 2 (exits.holdout_verdict),
@@ -534,6 +538,20 @@ def check_criteria(
         ))
     if tpsl is None:
         out.append(CheckResult("tpsl_rules", "skip", "no TP/SL evaluation supplied"))
+    elif all(k in tpsl for k in _MATCH_KEYS):
+        gap = tpsl["p_gap"] if "p_gap" in tpsl else tpsl.get("p_tp_gap", math.nan)
+        ok, detail = judge_tpsl(k_tp=tpsl["k_tp"], k_sl=tpsl["k_sl"], sharpe=tpsl["sharpe"],
+                                hold_sharpe=tpsl["hold_sharpe"], max_dd=tpsl["max_dd"],
+                                hold_max_dd=tpsl["hold_max_dd"], hit_gap=gap,
+                                hit_applicable=tpsl.get("p_applicable"), tolerance=criteria.tpsl_prob_tolerance)
+        if tpsl.get("p_applicable") is not False and (tpsl["k_tp"] is not None or tpsl["k_sl"] is not None):
+            tested = tpsl.get("p_tested")
+            listed = f" over {', '.join(_HIT_LABELS.get(c, c) for c in tested)}" if tested else ""
+            detail += f" ({_HIT_LABELS.get(tpsl.get('p_gap_class') or 'tp', 'P(TP hit first)')}){listed}"
+        label = "EXIT ORDERS" if tpsl.get("beats_hold") else "RISK REFERENCE levels"
+        extra = f"; {tpsl['detail']}" if tpsl.get("detail") else ""
+        out.append(_check("tpsl_rules", ok, f"{detail}; levels labeled {label} (beats-hold test, not part of "
+                                            f"this criterion){extra}"))
     else:
         beats = bool(tpsl["beats_hold"])
         tol = criteria.tpsl_prob_tolerance
@@ -558,6 +576,40 @@ def check_criteria(
 
 
 _HIT_LABELS = {"tp": "P(TP hit first)", "sl": "P(SL hit first)", "time": "P(neither hit)"}
+_MATCH_KEYS = ("k_tp", "k_sl", "sharpe", "hold_sharpe", "max_dd", "hold_max_dd")
+
+
+def _finite(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _num(x: Any, spec: str) -> str:
+    return format(x, spec) if _finite(x) else "n/a"
+
+
+def judge_tpsl(*, k_tp: Any, k_sl: Any, sharpe: Any, hold_sharpe: Any, max_dd: Any, hold_max_dd: Any,
+               hit_gap: Any, hit_applicable: Any, tolerance: float) -> tuple[bool, str]:
+    """Criterion 6 per plan 0 ("TP/SL rules match or beat a plain 12-month hold on net Sharpe ratio and max
+    drawdown, and P(TP hit first) is calibrated"): (pass, detail). The hold pair (k_tp and k_sl None, no
+    barriers) matches hold by identity and has no hit probabilities -> pass. A barrier pair passes when its
+    net Sharpe >= hold's, its max drawdown (<= 0) is no worse than hold's, and the hit-probability
+    calibration gap is <= `tolerance` (skipped when `hit_applicable` is False). No significance gate: the
+    Newey-West beats-hold test only decides EXIT ORDERS vs RISK REFERENCE. A missing / NaN number fails.
+    Used by `check_criteria` (train) and `holdout` (the holdout and the re-judged walk-forward column)."""
+    if k_tp is None and k_sl is None:
+        return True, ("the pair is plain hold (no barriers): it matches hold by identity; hit-probability "
+                      "calibration not applicable")
+    sharpe_ok = _finite(sharpe) and _finite(hold_sharpe) and sharpe >= hold_sharpe - 1e-9
+    dd_ok = _finite(max_dd) and _finite(hold_max_dd) and max_dd >= hold_max_dd - 1e-12
+    if hit_applicable is False:
+        cal_ok, cal = True, "hit-probability calibration not applicable"
+    else:
+        cal_ok = _finite(hit_gap) and hit_gap <= tolerance + 1e-12
+        cal = f"largest hit-probability calibration gap {_num(hit_gap, '.1%')} (need <= {tolerance:.0%})"
+    detail = (f"match-or-beat hold: net Sharpe {_num(sharpe, '.2f')} vs hold {_num(hold_sharpe, '.2f')} "
+              f"({'ok' if sharpe_ok else 'below hold'}), max drawdown {_num(max_dd, '.1%')} vs hold "
+              f"{_num(hold_max_dd, '.1%')} ({'ok' if dd_ok else 'worse than hold'}); {cal}")
+    return bool(sharpe_ok and dd_ok and cal_ok), detail
 
 
 def _check(name: str, ok: bool, detail: str) -> CheckResult:

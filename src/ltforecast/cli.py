@@ -1,10 +1,13 @@
-"""ltforecast command line: ingest -> build -> check -> labels -> features -> baselines -> train -> fit-final."""
+"""ltforecast command line: ingest -> build -> check -> labels -> features -> baselines -> train -> fit-final
+-> robustness -> forecast -> holdout -> monthly / monitor / retrain.
+
+The clock is read here only (`check`, `holdout`, `monthly`, `retrain`) and passed down, so the library
+functions are testable at any date."""
 
 from __future__ import annotations
 
 from pathlib import Path
-
-import json
+from typing import NoReturn
 
 import polars as pl
 import typer
@@ -12,9 +15,7 @@ import typer
 from ltforecast.config import DEFAULT_CONFIG, load_config
 from ltforecast.ingest import fred, sharadar, synthetic
 from ltforecast.pit import tables
-from ltforecast.quality import universe_counts
 from ltforecast.store import Store
-from ltforecast.universe import build_universe
 
 app = typer.Typer(no_args_is_help=True, help="Long-horizon stock return forecasting")
 ingest_app = typer.Typer(no_args_is_help=True, help="Download vendor data into data/raw")
@@ -105,144 +106,53 @@ def ingest_synthetic(
 @app.command()
 def build(config: Path = ConfigOpt) -> None:
     """Build core point-in-time tables and the monthly universe from data/raw."""
-    cfg = load_config(config)
-    store = Store(cfg.data_dir)
+    from ltforecast.steps import build_core
 
-    actions = store.scan_raw("sharadar", "ACTIONS").collect()
-    securities = tables.build_securities(store.scan_raw("sharadar", "TICKERS").collect(), actions, cfg.delisting)
-    store.write("securities", securities)
-    typer.echo(f"securities: {securities.height:,} ({securities['delisted_date'].is_not_null().sum():,} delisted)")
-
-    prices = tables.build_prices(store.scan_raw("sharadar", "SEP"), actions, securities)
-    store.write("prices_daily", prices)
-    typer.echo(f"prices_daily: {prices.height:,}")
-
-    fund = tables.build_fundamentals(store.scan_raw("sharadar", "SF1"), securities, cfg.pit.sf1_dimensions)
-    store.write("fundamentals_pit", fund)
-    typer.echo(f"fundamentals_pit: {fund.height:,}")
-
-    mcap = tables.build_marketcap(store.scan_raw("sharadar", "DAILY"), securities, cfg.universe.marketcap_unit)
-    store.write("marketcap_daily", mcap)
-
-    macro = store.scan_raw("fred", "OBSERVATIONS").collect()
-    store.write("macro_pit", macro)
-
-    universe = build_universe(prices, securities, mcap, macro, cfg.universe, cfg.dates.history_start)
-    store.write("universe", universe)
-    n = universe_counts(universe)["n"]
-    typer.echo(f"universe: {n.len()} months, median {n.median():.0f} stocks/month")
-
-    # provenance of the core tables: later phases (holdout, report, production) read it
-    provenance = {"synthetic": False}
-    if synthetic.raw_is_synthetic(store):
-        provenance = {"synthetic": True, **json.loads(synthetic.marker_path(store).read_text())}
-        typer.echo("WARNING: SYNTHETIC DATA. The core tables are built from simulated data, not vendor data.")
-    path = store.root / "core" / "PROVENANCE.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(provenance, indent=2) + "\n")
+    build_core(load_config(config), echo=typer.echo)
 
 
 @app.command()
 def labels(config: Path = ConfigOpt) -> None:
     """Build forward-return and triple-barrier labels from the core tables (plan section 2)."""
-    from ltforecast.labels import build_labels, delisting_returns
-    from ltforecast.levels import barrier_labels, trailing_sigma
+    from ltforecast.steps import run_labels
 
-    cfg = load_config(config)
-    store = Store(cfg.data_dir)
-    rules = cfg.labels
-    prices = store.scan("prices_daily").collect()
-    securities = store.scan("securities").collect()
-
-    lab, bench = build_labels(
-        prices,
-        store.scan("universe").collect(),
-        store.scan("marketcap_daily").collect(),
-        securities,
-        rules,
-        cfg.delisting,
-        cfg.dates,
-    )
-    store.write("benchmark_daily", bench)
-    store.write("labels", lab)
-    for name in rules.horizons:
-        n = lab[f"fwd_ret_{name}"].is_not_null().sum()
-        typer.echo(f"labels {name}: {n:,} of {lab.height:,} rows")
-
-    b = rules.barriers
-    calendar = bench["date"]
-    entries = (
-        lab.filter(pl.col(f"fwd_ret_{b.horizon}").is_not_null())
-        .select("security_id", "date")
-        .join(trailing_sigma(prices, b.sigma_window, b.sigma_min_obs), on=["security_id", "date"], how="left")
-    )
-    bar = barrier_labels(
-        prices,
-        entries,
-        delisting_returns(securities, cfg.delisting, calendar),
-        calendar,
-        rules.horizons[b.horizon],
-        b,
-    )
-    store.write("barrier_labels", bar)
-    typer.echo(f"barrier_labels: {bar.height:,} rows ({len(b.k_tp) * len(b.k_sl)} TP/SL pairs)")
+    run_labels(load_config(config), echo=typer.echo)
 
 
 @app.command()
 def features(config: Path = ConfigOpt) -> None:
     """Build features_raw and features (plan section 3), then the univariate IC and shift-test reports."""
-    from ltforecast.dataset import modeling_frame
-    from ltforecast.features.build import SF1_METRICS, build_features
-    from ltforecast.features.catalog import load_catalog
-    from ltforecast.features.leakage import shift_test, univariate_ic
-    from ltforecast.features.panel import make_context
+    from ltforecast.steps import run_features
 
-    cfg = load_config(config)
-    store = Store(cfg.data_dir)
-    catalog = load_catalog()
-    raw, feats = build_features(make_context(store, cfg, metrics=SF1_METRICS), catalog)
-    store.write("features_raw", raw)
-    store.write("features", feats)
-    typer.echo(f"features: {feats.height:,} rows, {len(catalog.names())} features, {len(catalog.model_columns())} model columns")
-
-    # Reports use development rows only: modeling_frame never reads gap or holdout labels.
-    frame = modeling_frame(store, cfg, catalog, periods=("dev",))
-    cols = catalog.linear_columns()
-    signs = pl.DataFrame({"feature": catalog.names(), "sign": [catalog.spec(n).sign for n in catalog.names()]})
-    ic = univariate_ic(frame, cols).join(signs, on="feature", how="left")
-    shift = shift_test(frame, cols)
-    reports = store.root / "reports"
-    reports.mkdir(parents=True, exist_ok=True)
-    ic.write_csv(reports / "feature_ic.csv")
-    shift.write_csv(reports / "feature_shift_test.csv")
-    flagged = shift.filter(pl.col("flagged"))["feature"].to_list()
-    typer.echo(f"univariate IC and shift test on {frame.height:,} dev rows -> {reports}")
-    typer.echo(f"shift test: {', '.join(flagged) + ' FLAGGED (IC improves when lagged a month)' if flagged else 'no feature flagged'}")
+    run_features(load_config(config), echo=typer.echo)
 
 
 @app.command()
 def check(config: Path = ConfigOpt) -> None:
     """Run data-quality tests. Exits non-zero if any check fails."""
-    from ltforecast.quality import run_all
+    from ltforecast.steps import run_checks
 
-    cfg = load_config(config)
-    store = Store(cfg.data_dir)
-    results = run_all(store, cfg)
-    for r in results:
-        typer.echo(f"[{r.status.upper():4}] {r.name}: {r.detail}")
-    typer.echo(f"coverage and spot-check reports in {store.root / 'reports'}")
+    import datetime as dt
+
+    results = run_checks(load_config(config), echo=typer.echo, today=dt.date.today())
     if any(r.status == "fail" for r in results):
         raise typer.Exit(1)
 
 
-def _model_config(config: Path, model_config: Path | None, fast: bool):
+def _model_config_path(config: Path, model_config: Path | None) -> Path:
     """model.yaml: --model-config, else the one next to universe.yaml, else the repo default."""
-    from ltforecast.modelconfig import DEFAULT_MODEL_CONFIG, load_model_config
+    from ltforecast.modelconfig import DEFAULT_MODEL_CONFIG
 
     if model_config is None:
         beside = Path(config).parent / "model.yaml"
         model_config = beside if beside.exists() else DEFAULT_MODEL_CONFIG
-    return load_model_config(model_config, fast=fast)
+    return Path(model_config)
+
+
+def _model_config(config: Path, model_config: Path | None, fast: bool):
+    from ltforecast.modelconfig import load_model_config
+
+    return load_model_config(_model_config_path(config, model_config), fast=fast)
 
 
 def _synthetic_warning(store: Store) -> None:
@@ -257,11 +167,14 @@ def baselines(fast: bool = FastOpt, config: Path = ConfigOpt, model_config: Path
     """Walk the plan-5 baselines (B0-B3) forward; writes data/models/oof/<name>.parquet and
     data/reports/baselines.csv."""
     from ltforecast.features.catalog import load_catalog
-    from ltforecast.pipeline import reports_dir, run_baselines
+    from ltforecast.pipeline import LiveModelsLocked, reports_dir, run_baselines
 
     cfg = load_config(config)
     store = Store(cfg.data_dir)
-    table, _ = run_baselines(store, cfg, _model_config(config, model_config, fast), load_catalog())
+    try:
+        table, _ = run_baselines(store, cfg, _model_config(config, model_config, fast), load_catalog())
+    except LiveModelsLocked as e:
+        _fail(str(e))
     _synthetic_warning(store)
     for row in table.iter_rows(named=True):
         typer.echo(f"{row['model']:<26} mean IC {row['mean_ic']:+.4f}  NW t {row['nw_tstat']:+.2f}")
@@ -273,11 +186,15 @@ def train(fast: bool = FastOpt, config: Path = ConfigOpt, model_config: Path | N
     """Walk-forward training of the plan-6 models on development rows; writes
     data/models/oof/forecast.parquet and data/reports/train_report.{json,md}."""
     from ltforecast.features.catalog import load_catalog
+    from ltforecast.pipeline import LiveModelsLocked
     from ltforecast.pipeline import train as run_train
 
     cfg = load_config(config)
     store = Store(cfg.data_dir)
-    result = run_train(store, cfg, _model_config(config, model_config, fast), load_catalog())
+    try:
+        result = run_train(store, cfg, _model_config(config, model_config, fast), load_catalog())
+    except LiveModelsLocked as e:
+        _fail(str(e))
     _synthetic_warning(store)
     for c in result.report["criteria"]:
         typer.echo(f"[{c['status'].upper():4}] {c['n']}. {c['name']}: {c['detail']}")
@@ -290,13 +207,228 @@ def train(fast: bool = FastOpt, config: Path = ConfigOpt, model_config: Path | N
 def fit_final(fast: bool = FastOpt, config: Path = ConfigOpt, model_config: Path | None = ModelConfigOpt) -> None:
     """Refit every model on all development rows (after `train`); writes data/models/final/."""
     from ltforecast.features.catalog import load_catalog
+    from ltforecast.pipeline import LiveModelsLocked
     from ltforecast.pipeline import fit_final as run_fit_final
 
     cfg = load_config(config)
     store = Store(cfg.data_dir)
-    out = run_fit_final(store, cfg, _model_config(config, model_config, fast), load_catalog())
+    try:
+        out = run_fit_final(store, cfg, _model_config(config, model_config, fast), load_catalog())
+    except LiveModelsLocked as e:
+        _fail(str(e))
     _synthetic_warning(store)
     typer.echo(f"final models (trained through {cfg.dates.dev_end}) -> {out}")
+
+
+def _date(value: str | None, flag: str) -> "dt.date | None":
+    import datetime as dt
+
+    if value is None:
+        return None
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError as e:
+        raise typer.BadParameter(f"{flag} must be YYYY-MM-DD, got {value!r}") from e
+
+
+def _repo_dir() -> Path:
+    """The git work tree `holdout` freezes: this repository (tests point it at a tmp repo)."""
+    from ltforecast.config import REPO_ROOT
+
+    return REPO_ROOT
+
+
+def _fail(message: str, code: int = 1) -> NoReturn:
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(code)
+
+
+@app.command()
+def robustness(fast: bool = FastOpt, config: Path = ConfigOpt, model_config: Path | None = ModelConfigOpt) -> None:
+    """Plan-7 robustness tests on the development OOF of `train`; writes data/reports/robustness.{json,md}.
+    Exits 0 even when tests fail (documenting failures is the point); 1 only if the run itself breaks."""
+    from ltforecast import robustness as R
+    from ltforecast.features.catalog import load_catalog
+
+    cfg = load_config(config)
+    store = Store(cfg.data_dir)
+    try:
+        results = R.run_all(store, cfg, _model_config(config, model_config, fast), load_catalog())
+    except (FileNotFoundError, ValueError) as e:
+        _fail(str(e))
+    json_path, md_path = R.write_reports(store, results)
+    _synthetic_warning(store)
+    for r in results:
+        typer.echo(f"[{r.status.upper()}] {r.name}: {r.detail}")
+    counts = {s: sum(r.status == s for r in results) for s in R.STATUSES}
+    typer.echo(", ".join(f"{n} {s}" for s, n in counts.items()) + f"; report -> {md_path} and {json_path}")
+
+
+@app.command()
+def forecast(
+    ticker: str = typer.Argument(..., help="Ticker, case-insensitive"),
+    date: str | None = typer.Option(None, "--date", help="Prediction date YYYY-MM-DD (default: latest complete month-end, as monthly)"),
+    as_json: bool = typer.Option(False, "--json", help="Print the forecast as JSON"),
+    config: Path = ConfigOpt,
+    model_config: Path | None = ModelConfigOpt,
+) -> None:
+    """Plan-8 ticker report from data/models/final: rank, P(beat), range, TP/SL levels, drivers, health."""
+    from ltforecast.features.catalog import load_catalog
+    from ltforecast.report import render_json, render_text, ticker_forecast
+
+    cfg = load_config(config)
+    store = Store(cfg.data_dir)
+    day = _date(date, "--date")
+    try:
+        f = ticker_forecast(store, cfg, _model_config(config, model_config, False), load_catalog(), ticker, day)
+    except (ValueError, FileNotFoundError) as e:  # TickerError is a ValueError
+        _fail(str(e))
+    # render_text prints the SYNTHETIC DATA banner itself
+    typer.echo((render_json(f) if as_json else render_text(f)).rstrip("\n"))
+
+
+@app.command()
+def holdout(
+    i_understand: bool = typer.Option(
+        False, "--i-understand-this-runs-once", help="Required: the holdout is evaluated once per data directory"
+    ),
+    fast: bool = typer.Option(False, "--fast", help="Use the fast model settings (only to match a `train --fast`)"),
+    allow_fast_on_real_data: bool = typer.Option(
+        False, "--allow-fast-on-real-data",
+        help="With --fast on data not marked synthetic: spend the one-time holdout on the fast models anyway"),
+    config: Path = ConfigOpt,
+    model_config: Path | None = ModelConfigOpt,
+) -> None:
+    """Plan-9 one-time holdout evaluation and go / no-go decision (once per holdout range per data directory and,
+    via the experiment log, per repository). Without the flag: print the plan, exit 2."""
+    import datetime as dt
+    import json
+
+    from ltforecast import holdout as H
+    from ltforecast.dataset import HoldoutLockedError
+    from ltforecast.features.catalog import load_catalog
+    from ltforecast.modelconfig import load_model_config
+
+    cfg = load_config(config)
+    store = Store(cfg.data_dir)
+    mpath = _model_config_path(config, model_config)
+    mcfg = load_model_config(mpath, fast=fast)
+    if not i_understand:
+        typer.echo(H.plan_text(store, cfg, mcfg))
+        raise typer.Exit(2)
+    try:
+        res = H.evaluate_holdout(store, cfg, mcfg, load_catalog(), repo_dir=_repo_dir(), model_config_path=mpath,
+                                 config_path=Path(config), now=dt.datetime.now(dt.UTC),
+                                 allow_fast=allow_fast_on_real_data)
+    except H.HoldoutAlreadyEvaluated as e:
+        stored = H.read_result(store)
+        typer.echo(f"error: {e}", err=True)
+        if stored is not None:
+            typer.echo(json.dumps(stored, indent=2, sort_keys=True))
+        elif H.opened_path(store).exists():
+            typer.echo(f"no {H.result_path(store)}: an earlier run opened the holdout labels and did not finish; "
+                       "the holdout is spent and is never evaluated again")
+        raise typer.Exit(1) from e
+    except (H.HoldoutRefused, HoldoutLockedError, FileNotFoundError) as e:
+        _fail(str(e))
+    _synthetic_warning(store)
+    for c in res.result.get("criteria", []):
+        typer.echo(f"[{str(c['status']).upper():4}] {c['n']}. {c['name']}: {c['detail']}")
+    typer.echo(f"decision: {res.decision.outcome} (active model {res.decision.active}): {res.decision.reason}")
+    typer.echo(f"freeze: commit {res.freeze.commit[:12]}; {res.freeze.tag_note}")
+    for name, path in res.paths.items():
+        typer.echo(f"{name} -> {path}")
+
+
+@app.command()
+def monthly(
+    date: str | None = typer.Option(None, "--date", help="Month-end to score (default: the latest complete one)"),
+    no_refresh: bool = typer.Option(False, "--no-refresh", help="Skip the vendor download"),
+    checks: str = typer.Option("enforce", "--checks", help="enforce (abort on any FAIL) or warn (tiny test universes; a warn run "
+                                "whose checks FAILED on data not marked synthetic is archived but never official)"),
+    config: Path = ConfigOpt,
+    model_config: Path | None = ModelConfigOpt,
+) -> None:
+    """Plan-10 monthly job: refresh -> build -> check -> labels -> features -> score -> archive -> monitor."""
+    import datetime as dt
+
+    from ltforecast import production
+    from ltforecast.features.catalog import load_catalog
+
+    if checks not in production.CHECK_MODES:
+        raise typer.BadParameter(f"--checks must be one of {', '.join(production.CHECK_MODES)}")
+    cfg = load_config(config)
+    store = Store(cfg.data_dir)
+    day = _date(date, "--date")
+    try:
+        production.monthly(store, cfg, _model_config(config, model_config, False), load_catalog(), date=day,
+                           refresh=not no_refresh, now=dt.datetime.now(dt.UTC), checks=checks, echo=typer.echo)
+    except production.ChecksFailed as e:
+        _fail(str(e))
+    except (ValueError, FileNotFoundError) as e:
+        _fail(str(e))
+    _synthetic_warning(store)
+
+
+@app.command()
+def monitor(
+    as_of: str | None = typer.Option(None, "--as-of", help="Monitoring date (default: the latest complete month-end)"),
+    config: Path = ConfigOpt,
+    model_config: Path | None = ModelConfigOpt,
+) -> None:
+    """Plan-10 monitoring of the official prediction log: live IC, PSI, coverage, calibration, TP/SL drift,
+    kill switch; writes data/reports/monitor_<as_of>.{json,md}."""
+    from ltforecast import monitor as mon
+    from ltforecast import production
+    from ltforecast.features.catalog import load_catalog
+
+    cfg = load_config(config)
+    store = Store(cfg.data_dir)
+    day = _date(as_of, "--as-of")
+    if day is None:
+        day = production.default_date(store, production.latest_month_end(production.price_calendar(store)))
+    rep = mon.run(store, cfg, _model_config(config, model_config, False), load_catalog(), as_of=day)
+    js = rep.to_json()
+    _synthetic_warning(store)
+    typer.echo(f"monitor as of {js['as_of']}; active model {js['active_model']}")
+    for h, sec in js["live_ic"].items():
+        typer.echo(f"live {h} IC [{sec['status']}]: {sec['detail']}")
+    typer.echo(f"kill switch: {mon.kill_switch_state(js['kill_switch'])}: {js['kill_switch']['detail']}")
+    for a in js["alerts"]:
+        typer.echo(f"[{a['severity'].upper()}] {a['name']}: {a['detail']}")
+    if not js["alerts"]:
+        typer.echo("no alerts")
+    for name, path in rep.paths.items():
+        typer.echo(f"{name} -> {path}")
+
+
+@app.command()
+def retrain(
+    through: str = typer.Option(..., "--through", help="As-of date YYYY-MM-DD: rows whose 12m labels matured by it"),
+    fast: bool = FastOpt,
+    config: Path = ConfigOpt,
+    model_config: Path | None = ModelConfigOpt,
+) -> None:
+    """Plan-10 annual retrain into data/models/candidates/<run_id>/ and the pre-set promotion rule. Allowed
+    only after the holdout evaluation."""
+    import datetime as dt
+
+    from ltforecast import production
+    from ltforecast.dataset import HoldoutLockedError
+    from ltforecast.features.catalog import load_catalog
+
+    cfg = load_config(config)
+    store = Store(cfg.data_dir)
+    day = _date(through, "--through")
+    try:
+        res = production.retrain(store, cfg, _model_config(config, model_config, fast), load_catalog(), through=day,
+                                 now=dt.datetime.now(dt.UTC), echo=typer.echo)
+    except (HoldoutLockedError, FileNotFoundError, FileExistsError) as e:
+        _fail(str(e))
+    _synthetic_warning(store)
+    typer.echo(f"{'PROMOTED' if res.promoted else 'kept the incumbent'}: candidate {res.run_id} -> {res.candidate_dir}")
+    if res.archive_dir is not None:
+        typer.echo(f"previous final models archived -> {res.archive_dir}")
 
 
 if __name__ == "__main__":

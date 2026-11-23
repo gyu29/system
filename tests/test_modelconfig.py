@@ -169,3 +169,92 @@ def test_calibration_min_dates_and_vol_refit(tmp_path, raw):
     raw["calibration"]["min_dates"] = raw["calibration"]["window_months"] + 1
     with pytest.raises(ValueError, match="min_dates"):
         load_model_config(write(tmp_path, raw))
+
+
+# Phases 7-10: robustness / production / monitor ------------------------------------------------------
+
+
+def test_phase_thresholds_are_the_preset_numbers():
+    # DESIGN_710: fixed before anything was run; if this test has to change, a threshold was tuned
+    from ltforecast.modelconfig import MonitorParams, ProductionParams, RobustnessParams
+
+    mc = load_model_config()
+    assert mc.robustness == RobustnessParams(
+        sub_periods=((2010, 2014), (2015, 2019), (2020, 2021)), optional_sub_periods=((2008, 2009),),
+        max_sector_share=0.40, min_sector_names=5, max_ablation_drop=0.5, max_shuffled_ic=0.01,
+        max_shuffled_tstat=2.0, permutation_seed=0, portfolio_top_fraction=0.20, max_annual_turnover=0.8,
+        crash_years=(2008, 2020), gap_risk_cost_multiplier=2.0, max_neighbour_sharpe_gap=0.15,
+        min_ic_names=10,   # added at integration: the min_n run_all already used, now in the yaml
+    )
+    assert mc.production == ProductionParams(
+        holdout_min_label_coverage=0.95, holdout_min_tstat=2.0, retrain_ic_tolerance=0.005, report_top_n=20,
+    )
+    assert mc.monitor == MonitorParams(
+        rolling_months=12, nw_lags_3m=3, nw_lags_6m=6, psi_bins=10, psi_alert=0.25, universe_change_alert=0.10,
+        nonnull_change_alert=0.10, nonnull_trailing_months=12, tpsl_drift_alert=0.10, stop_cluster_multiple=3.0,
+        kill_switch_max_mean_ic=0.0, kill_switch_tstat=-2.0, kill_switch_min_months=12,
+    )
+    # the yaml spells out every field (nothing silently defaulted) and the defaults equal the yaml
+    for sec, obj in (("robustness", mc.robustness), ("production", mc.production), ("monitor", mc.monitor)):
+        assert set(mc.raw[sec]) == {f.name for f in __import__("dataclasses").fields(obj)}, sec
+        assert obj == type(obj)(), sec
+    assert "pre-set" in DEFAULT_MODEL_CONFIG.read_text().lower() and "never tuned" in DEFAULT_MODEL_CONFIG.read_text().lower()
+
+
+def test_phase_sections_are_optional_and_reject_typos(tmp_path, raw):
+    from ltforecast.modelconfig import MonitorParams, RobustnessParams
+
+    for sec in ("robustness", "production", "monitor"):
+        del raw[sec]
+    mc = load_model_config(write(tmp_path, raw))
+    assert mc.robustness == RobustnessParams() and mc.monitor == MonitorParams()
+    raw["monitor"] = {"psi_alrt": 0.2}
+    with pytest.raises(ValueError, match="psi_alrt"):
+        load_model_config(write(tmp_path, raw))
+    raw["monitor"] = {"rolling_months": 12.5}
+    with pytest.raises(ValueError, match="rolling_months"):
+        load_model_config(write(tmp_path, raw))
+
+
+@pytest.mark.parametrize("sec,key,value", [
+    ("robustness", "sub_periods", [[2015, 2010]]),
+    ("robustness", "sub_periods", [[2010]]),
+    ("robustness", "sub_periods", []),
+    ("robustness", "max_sector_share", 1.5),
+    ("robustness", "gap_risk_cost_multiplier", 0.5),
+    ("robustness", "min_ic_names", 1),
+    ("production", "holdout_min_label_coverage", 0.0),
+    ("production", "retrain_ic_tolerance", -0.01),
+    ("monitor", "kill_switch_tstat", 2.0),
+    ("monitor", "psi_bins", 1),
+    ("monitor", "stop_cluster_multiple", 1.0),
+])
+def test_phase_section_bad_values_raise(tmp_path, raw, sec, key, value):
+    raw[sec][key] = value
+    with pytest.raises(ValueError, match=key):
+        load_model_config(write(tmp_path, raw))
+
+
+def test_fast_cannot_override_phase_thresholds(tmp_path, raw):
+    raw["fast"]["robustness"] = {"max_sector_share": 0.9}
+    with pytest.raises(ValueError, match="robustness"):
+        load_model_config(write(tmp_path, raw))
+
+
+def test_phase_sections_stay_out_of_the_model_hashes(tmp_path, raw):
+    from ltforecast.pipeline import effective_config_hash, model_config_hash
+    from ltforecast.validation.experiments import config_hash
+
+    base = load_model_config(write(tmp_path, raw))
+    raw["monitor"]["psi_alert"] = 0.3
+    edited = load_model_config(write(tmp_path, raw))
+    assert edited.monitor.psi_alert == 0.3
+    assert effective_config_hash(edited) == effective_config_hash(base)
+    assert model_config_hash(edited) == model_config_hash(base)
+    for sec in ("robustness", "production", "monitor"):
+        del raw[sec]
+    bare = load_model_config(write(tmp_path, raw))
+    # the hash of a yaml without the new sections is what train/fit-final stored before Phase 7
+    assert model_config_hash(bare) == config_hash(bare.raw) == model_config_hash(base)
+    raw["lgbm"]["num_leaves"] = 31
+    assert effective_config_hash(load_model_config(write(tmp_path, raw))) != effective_config_hash(base)

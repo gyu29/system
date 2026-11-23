@@ -770,3 +770,32 @@ def test_check_criteria_six_uses_the_worst_tested_hit_class():
     hold = run({"beats_hold": True, "p_gap": math.nan, "p_applicable": False})
     assert hold.status == "pass" and "not applicable" in hold.detail
     assert run({"beats_hold": False, "p_gap": math.nan, "p_applicable": False}).status == "fail"
+
+
+def test_check_criteria_six_match_or_beat_form():
+    report = fake_report(0.05, 2.5, 15)
+    base = {"k_tp": 0.75, "k_sl": 0.5, "sharpe": 0.60, "hold_sharpe": 0.60, "max_dd": -0.20,
+            "hold_max_dd": -0.20, "p_gap": 0.05, "beats_hold": False}
+
+    def run(**kw):
+        return m.check_criteria(report, CRITERIA, tpsl=base | kw)[-1]
+
+    # plan 0: MATCH or beat hold; no t >= 2 gate (beats_hold only sets the label)
+    r = run()
+    assert r.status == "pass" and "RISK REFERENCE" in r.detail
+    assert "EXIT ORDERS" in run(beats_hold=True, sharpe=0.9).detail
+    assert run(sharpe=0.5999).status == "fail"            # Sharpe below hold
+    assert run(max_dd=-0.2001).status == "fail"           # worse drawdown
+    assert run(p_gap=0.051).status == "fail"              # calibration outside 5 points
+    for bad in ("sharpe", "hold_sharpe", "max_dd", "hold_max_dd", "p_gap"):
+        assert run(**{bad: math.nan}).status == "fail", bad
+    assert run(p_gap=math.nan, p_applicable=False).status == "pass"
+    # the hold pair matches hold by identity, even with NaN numbers and beats_hold False
+    hold = run(k_tp=None, k_sl=None, sharpe=math.nan, p_gap=math.nan, p_applicable=False)
+    assert hold.status == "pass" and "plain hold" in hold.detail
+    # the holdout uses exactly this rule
+    holdout = pytest.importorskip("ltforecast.holdout")
+    args = dict(k_tp=0.75, k_sl=None, sharpe=0.4, hold_sharpe=0.5, max_dd=-0.1, hold_max_dd=-0.2, hit_gap=0.01,
+                hit_applicable=True, tolerance=0.05)
+    assert holdout.judge_tpsl(**args) == m.judge_tpsl(**args) == (False, m.judge_tpsl(**args)[1])
+

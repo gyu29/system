@@ -255,6 +255,19 @@ def test_family_ablation_pass():
     assert all(x["ratio"] == pytest.approx(1.0) for x in r.numbers["runs"][1:])
 
 
+
+def test_family_ablation_report_only_run_never_enters_the_verdict(tmp_path):
+    """Dropping `a` as a report-only group collapses the IC (-1), but the judged families still pass."""
+    r = R.family_ablation(wf_frame(-1), FOLDS, RULES, {"fc": ["c"]}, ["a", "b", "c"], maker, P,
+                          exp_dir=tmp_path, report_only={"sector_relative": ["a", "not_a_column"], "empty": []})
+    runs = {x["run"]: x for x in r.numbers["runs"]}
+    assert set(runs) == {"all", "fc", "sector_relative"}
+    assert runs["sector_relative"]["report_only"] and not runs["fc"]["report_only"]
+    assert runs["sector_relative"]["mean_ic"] == pytest.approx(-1.0) and runs["sector_relative"]["dropped"] == 1
+    assert r.status == "pass" and r.numbers["failing_families"] == []
+    assert "report only, without sector_relative" in r.detail
+    assert read_runs(tmp_path)["name"].to_list()[-1] == "robustness/ablation/without_sector_relative"
+
 def test_family_columns_from_catalog():
     from ltforecast.features.catalog import load_catalog
 
@@ -764,7 +777,7 @@ def test_run_all_on_realistic_data_reaches_verdicts_without_errors(tmp_path):
     mcfg = dataclasses.replace(base, experiments_dir=tmp_path, validation=RULES, robustness=rob)
     cfg = SimpleNamespace(labels=SimpleNamespace(barriers=GRID))
     catalog = SimpleNamespace(model_columns=lambda: ["a", "b", "c"], families=["fa", "fb", "fc"],
-                              names=lambda family: FAMILIES[family])
+                              names=lambda family: FAMILIES[family], sector_relative_names=lambda: [])
     out = R.run_all(None, cfg, mcfg, catalog, data=realistic_data(), make_factory=maker)
     by = {r.name: r for r in out}
     assert list(by) == list(R.TEST_NAMES)

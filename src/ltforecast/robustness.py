@@ -13,7 +13,8 @@ robustness.md (one table row per test, then "What failed": every fail and not_ru
  1 sub_periods      IC per configured sub-period; > 0 in each and > 0 overall after dropping any one
  2 size_terciles    per-date log_mcap terciles; large-cap IC > 0
  3 sectors          decile spread decomposed by sector; spread > 0 and no sector > max_sector_share
- 4 family_ablation  single-seed LightGBM walked forward without each family; IC_without >= (1 - drop) IC_all
+ 4 family_ablation  single-seed LightGBM walked forward without each family; IC_without >= (1 - drop) IC_all.
+                    Also, report only: without the within-sector `_sr` columns (sectors are current-only)
  5 permutation      the same model on labels shuffled within date; |IC| < max_shuffled_ic or |t| < 2
  6 feature_shift    leakage.shift_test on the OOF pred + the Phase 3 per-feature result
  7 alt_benchmarks   equal-weight and sector-neutral excess; criteria 1-2 verdicts and IC sign unchanged
@@ -323,12 +324,16 @@ def family_ablation(
     frame: pl.DataFrame, folds: Sequence[Fold], rules: ValidationRules, families: Mapping[str, Sequence[str]],
     cols: Sequence[str], make_factory: FactoryMaker, params: RobustnessParams, *,
     exp_dir: str | Path | None = None, log_config: dict | None = None, target: str = "target", lags: int = 12,
-    min_n: int = 10,
+    min_n: int = 10, report_only: Mapping[str, Sequence[str]] | None = None,
 ) -> TestResult:
     """Walk the ablation model forward (`runner.walk_forward`, the given folds and purge rules) on all
     `cols`, then once per family with that family's columns removed. Each run is logged as one trial
     (`log_new`, name robustness/ablation/<all | without_family>, config = `log_config` + the dropped
-    columns + fold names). pass: `ablation_verdict` with params.max_ablation_drop."""
+    columns + fold names). pass: `ablation_verdict` with params.max_ablation_drop.
+
+    `report_only` groups (e.g. the `_sr` columns, built on current-only sectors) are dropped and run
+    the same way, logged as trials and reported with `report_only: true`, but never enter the verdict:
+    the pre-registered pass condition is unchanged."""
     from ltforecast.validation.runner import walk_forward
 
     name = "family_ablation"
@@ -339,7 +344,9 @@ def family_ablation(
     base_cfg = {"kind": "robustness", "notes": "robustness", "test": name, "target": target,
                 "folds": [f.name for f in folds]} | (log_config or {})
     before = _trials(exp_dir)
-    runs = [("all", [])] + [(fam, list(fc)) for fam, fc in families.items()]
+    extra = {k: [c for c in v if c in set(cols)] for k, v in (report_only or {}).items()}
+    extra = {k: v for k, v in extra.items() if v}
+    runs = [("all", [])] + [(fam, list(fc)) for fam, fc in families.items()] + list(extra.items())
     rows, logged = [], 0
     for fam, drop in runs:
         use = [c for c in cols if c not in set(drop)]
@@ -349,18 +356,20 @@ def family_ablation(
         n = _log(exp_dir, run_name, base_cfg | {"dropped": drop, "n_cols": len(use)}, s)
         logged += n or 0
         rows.append({"run": fam, "dropped": len(drop), "mean_ic": s["mean_ic"], "nw_tstat": s["nw_tstat"],
-                     "n_months": s["n_months"], "logged_trials": n})
+                     "n_months": s["n_months"], "logged_trials": n, "report_only": fam in extra})
     ic_all = rows[0]["mean_ic"]
-    without = {r["run"]: r["mean_ic"] for r in rows[1:]}
+    judged = [r for r in rows[1:] if not r["report_only"]]
+    without = {r["run"]: r["mean_ic"] for r in judged}
     ok, bad = ablation_verdict(ic_all, without, params.max_ablation_drop)
     for r in rows[1:]:
         r["ratio"] = r["mean_ic"] / ic_all if _finite(ic_all) and ic_all != 0 and _finite(r["mean_ic"]) else None
     after = _trials(exp_dir)
     numbers = {"runs": rows, "ic_all": ic_all, "floor": floor * ic_all if _finite(ic_all) else None,
                "failing_families": bad, "trials_before": before, "trials_after": after, "new_trials": logged}
-    worst = min(rows[1:], key=lambda r: r["mean_ic"] if _finite(r["mean_ic"]) else -math.inf, default=None)
+    worst = min(judged, key=lambda r: r["mean_ic"] if _finite(r["mean_ic"]) else -math.inf, default=None)
+    info = "".join(f"report only, without {r['run']}: {_f(r['mean_ic'])}; " for r in rows if r["report_only"])
     detail = (f"IC with all features {_f(ic_all)}; " + (f"lowest without one family: {worst['run']} {_f(worst['mean_ic'])}; "
-              if worst else "") + (f"failing: {', '.join(bad)}; " if bad else "")
+              if worst else "") + (f"failing: {', '.join(bad)}; " if bad else "") + info
               + f"{logged} new trials logged (trial count {before} -> {after}).")
     return _verdict(name, ok, cond, numbers, detail)
 
@@ -953,7 +962,8 @@ def run_all(store: Store, cfg: Config, mcfg: ModelConfig, catalog: Catalog, *, o
         "sectors": lambda: sectors(ev, p, n_buckets=n_dec, lags=lags, min_n=p.min_ic_names),
         "family_ablation": lambda: family_ablation(
             inp.frame, inp.folds, mcfg.validation, family_columns(catalog), cols, make_factory, p,
-            exp_dir=mcfg.experiments_dir, log_config=log_cfg, lags=lags),
+            exp_dir=mcfg.experiments_dir, log_config=log_cfg, lags=lags,
+            report_only={"sector_relative": catalog.sector_relative_names()}),
         "permutation": lambda: permutation(
             inp.frame, inp.folds, mcfg.validation, make_factory(cols), p, exp_dir=mcfg.experiments_dir,
             log_config=log_cfg | {"n_cols": len(cols)}, lags=lags),

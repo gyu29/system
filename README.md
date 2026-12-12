@@ -298,17 +298,45 @@ retrain each January (`logs/` must exist; `%` is escaped for cron):
 
 ## Vendor assumptions to verify on the first real ingest
 
-These are encoded in code/config but were only tested against synthetic data:
+These are encoded in code/config but were only tested against synthetic data. `ltforecast check` (and
+the monthly gate) now tests each one that one data snapshot can test; a FAIL stops `monthly` unless
+`--checks warn`.
 
-1. `DAILY.marketcap` is in **millions** (`universe.marketcap_unit`) and is computed from filings known on that date.
-2. `SEP.volume` is split-adjusted like `SEP.close`, so `close × volume` is true dollar volume.
-   (`check` → `split_consistency` verifies the price side.)
-3. `ACTIONS` uses the same tickers as `TICKERS(table=SEP)`, with delisting codes
-   `bankruptcyliquidation`, `regulatorydelisting`, `voluntarydelisting`, `acquisitionby`, `mergerfrom`, `delisted`.
-4. Sector/industry come from `TICKERS`, which is current-only — not historical as the plan asks.
-5. SF1 AR* `sharesbas`, `shareswa`, `eps`, `epsdil` and `dps` are as first reported: on the share basis
-   of every split with ex-date before the filing date (`datekey`), and not restated for later splits.
-   `features.investment.split_adjusted_context` (also used by the Piotroski score in `features/quality.py`)
-   and `features.earnings.split_adjusted_eps_context` depend on this. SF1 `sharefactor` is not a
-   split-basis marker. (`check` → `share_basis` verifies it: a raw share ratio of about 1 across a split
-   means the counts are restated, and the split division in those helpers must be removed.)
+| # | Assumption | If it is wrong | Check | Status |
+|---|---|---|---|---|
+| 1 | `DAILY.marketcap` is in **millions** (`universe.marketcap_unit`) | the $300M floor moves by the unit error: the universe is empty or unfiltered | `marketcap_unit`: median market cap / (unadjusted close x latest ARQ `sharesbas`) within x2 of 1 | FAIL |
+| 1b | ...and is computed from filings known on that date | look-ahead in the size filter and the size features | none (needs DAILY vintages) | **unverified** |
+| 2 | `SEP.volume` is split-adjusted like `SEP.close` | ADV, the $1M liquidity floor, amihud and turnover are off by the cumulative split factor before each split | `volume_split_basis`: dollar volume continuous across splits (median \|r\| <= 0.5, >= 5 splits) | FAIL (WARN under 5 splits) |
+| 2b | the price side of the split adjustment | | `split_consistency` | WARN |
+| 3 | `ACTIONS` uses the same tickers as `TICKERS(table=SEP)` | splits and dividends are dropped or credited to the company that reused the ticker | `actions_coverage`: split/dividend rows on an unknown ticker or outside its price history <= 5% | FAIL (WARN > 1%) |
+| 3b | delisting codes are the ones in `delisting:` | an unlisted code gets `unknown_as` (-30%): a renamed merger code charges -30% to every takeover | `actions_coverage`: delisted universe members without a classified reason <= 50% | FAIL (WARN > 10%) |
+| 4 | sector/industry are point-in-time | see below | `sector_coverage` (missing sectors only) | **cannot be fixed with this vendor** |
+| 5 | SF1 AR* share counts and per-share values are as first reported, on the split basis of their filing date | every split-adjusted share count, EPS and DPS feature is wrong around splits | `share_basis` | FAIL (was WARN) |
+
+If `share_basis` fails on real data, the counts are restated: remove the split division in
+`features.investment.split_adjusted_context` (also used by the Piotroski score in `features/quality.py`)
+and `features.earnings.split_adjusted_eps_context`. SF1 `sharefactor` is not a split-basis marker.
+If `marketcap_unit` fails, the printed median ratio is the factor to apply to `universe.marketcap_unit`.
+
+## Known gaps
+
+What the pipeline does not do, what each gap can bias, and what guards it.
+
+1. **Sectors are current-only.** `TICKERS.sector` is today's classification, applied to every past month.
+   A company that changed sector (a reclassification or a change of business) is ranked
+   against its present-day peers in 2005. That leaks a little future information into the within-sector
+   ranks of value and quality (`<name>_sr`), and blurs the `sectors` and sector-neutral robustness tests.
+   Guard: `family_ablation` also walks the model forward without every `_sr` column and reports that IC
+   (report only: it never changes the pre-registered verdict, but it is one more logged trial). If the IC
+   falls materially without them, treat the `_sr` gain as possibly look-ahead. Fix: a point-in-time
+   classification source (e.g. historical SIC from SEC filings).
+2. **Point-in-time market cap is assumed, not tested (1b).** Only the unit is checked.
+3. **No second data vendor.** Robustness test 9 (`vendor_swap`) is `not_run`. Prices, fundamentals and
+   delistings all come from Sharadar, so a vendor-wide error is invisible to every other test.
+   Partial guard: `data/reports/spot_check.csv` lists 20 random (ticker, date, close) rows to compare by
+   hand against another source after each build.
+4. **Delisting returns are assumed.** Sharadar has none, so performance delistings get -30% and mergers
+   0% (`delisting:`). Mis-coded delistings are caught by `actions_coverage`; the -30% itself is a
+   literature value (Shumway 1997), not measured.
+5. **Holidays in the cron guard.** The monthly cron line counts weekdays, not trading days.
+6. **No dashboard.** The plan's Streamlit dashboard is deferred; the ticker report is CLI/JSON only.

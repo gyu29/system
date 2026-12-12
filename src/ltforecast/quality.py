@@ -65,8 +65,9 @@ def check_share_basis(fund: pl.DataFrame, prices: pl.DataFrame, max_err: float =
 
     For consecutive first-filed ARQ `sharesbas` values of a security, filed on F_prev < F, with splits of
     combined factor k != 1 dated in [F_prev, F), the raw ratio r = sharesbas(F) / sharesbas(F_prev) should
-    be about k. Warns when the median |log(r / k)| over those split events exceeds `max_err`; r of about 1
-    means the vendor restates counts and the split division in those helpers must go. Skips when no split
+    be about k. Fails when the median |log(r / k)| over those split events exceeds `max_err`: r of about 1
+    means the vendor restates counts, every split-adjusted share and EPS feature is then wrong, and the
+    split division in those helpers must go before anything is trained or scored. Skips when no split
     falls between two filings."""
     counts = (
         fund.lazy()
@@ -113,8 +114,139 @@ def check_share_basis(fund: pl.DataFrame, prices: pl.DataFrame, max_err: float =
     return _result(
         "share_basis", med <= max_err,
         f"{events.height} split events; median |log(shares ratio / split factor)| = {med:.3f} (limit {max_err:.3f})",
-        severity="warn",
+        severity="fail",
     )
+
+
+def check_marketcap_unit(mcap: pl.DataFrame, prices: pl.DataFrame, fund: pl.DataFrame, unit: float,
+                         max_err: float = math.log(2.0), max_filing_age_days: int = 120) -> CheckResult:
+    """Vendor assumption 1: DAILY.marketcap x `universe.marketcap_unit` is market cap in dollars.
+
+    At each month-end close, compares `market_cap` with close_unadj x the latest first-filed ARQ
+    `sharesbas` filed within `max_filing_age_days`. The median log ratio is the implied unit error
+    (a split between filing and date, or a second share class, moves single rows, not the median).
+    Fails when |median| > `max_err`: a wrong unit shifts the $300M universe floor by that factor."""
+    shares = (
+        fund.filter((pl.col("dimension") == "ARQ") & (pl.col("metric") == "sharesbas") & (pl.col("value") > 0))
+        .sort("security_id", "fiscal_period_end", "available_date")
+        .group_by("security_id", "fiscal_period_end", maintain_order=True).first()
+        .select("security_id", "available_date", pl.col("value").alias("shares"))
+        .sort("security_id", "available_date")
+    )
+    month_ends = (
+        prices.select("security_id", "date", "close_unadj")
+        .filter(pl.col("date") == pl.col("date").max().over(pl.col("date").dt.truncate("1mo")))
+    )
+    rows = (
+        month_ends.join(mcap.select("security_id", "date", "market_cap"), on=["security_id", "date"])
+        .sort("security_id", "date")
+        .join_asof(shares, left_on="date", right_on="available_date", by="security_id", strategy="backward",
+                   tolerance=f"{max_filing_age_days}d", check_sortedness=False)
+        .filter((pl.col("shares") > 0) & (pl.col("close_unadj") > 0) & (pl.col("market_cap") > 0))
+        .select((pl.col("market_cap") / (pl.col("close_unadj") * pl.col("shares"))).log().alias("err"))
+    )
+    if rows.height == 0:
+        return CheckResult("marketcap_unit", "skip", "no month-end with a market cap, a price and a recent share count")
+    med = float(rows["err"].median())
+    return _result(
+        "marketcap_unit", abs(med) <= max_err,
+        f"{rows.height} stock-months; market cap / (price x shares) median {math.exp(med):.3g} "
+        f"(1 = unit right; marketcap_unit={unit:g}, limit x{math.exp(max_err):g})",
+    )
+
+
+def check_volume_split_basis(prices: pl.DataFrame, window: int = 20, min_days: int = 10,
+                             min_events: int = 5) -> CheckResult:
+    """Vendor assumption 2: SEP.volume is split-adjusted like SEP.close, so close x volume is dollar volume.
+
+    Around each split (split_factor k != 1), the median close x volume over the `window` trading days
+    before and after the ex-date is compared: dollar volume is continuous when both are adjusted, and
+    jumps by k when volume is not. r = log(after / before) / log(k) is about 0 or about +-1 (either
+    split-ratio convention). Fails when the median |r| over events is > 0.5 with at least `min_events`
+    events (warns on fewer): ADV, the universe's $1M floor, amihud and turnover all read close x volume."""
+    p = (
+        prices.select("security_id", "date", "split_factor", (pl.col("close") * pl.col("volume")).alias("dv"))
+        .sort("security_id", "date")
+        .with_columns(pl.int_range(pl.len()).over("security_id").alias("i"))
+    )
+    events = p.filter(pl.col("split_factor").is_not_null() & (pl.col("split_factor") > 0)
+                      & ((pl.col("split_factor") - 1.0).abs() > 1e-9))
+    if events.height == 0:
+        return CheckResult("volume_split_basis", "skip", "no split in the price history")
+    win = (
+        events.select("security_id", pl.col("i").alias("ev_i"), "split_factor")
+        .join(p.select("security_id", "i", "dv"), on="security_id")
+        .filter(((pl.col("i") - pl.col("ev_i")).abs() <= window) & (pl.col("i") != pl.col("ev_i"))
+                & (pl.col("dv") > 0))
+        .with_columns((pl.col("i") > pl.col("ev_i")).alias("after"))
+        .group_by("security_id", "ev_i", "split_factor")
+        .agg(pl.col("dv").filter(~pl.col("after")).median().alias("pre"),
+             pl.col("dv").filter(~pl.col("after")).len().alias("n_pre"),
+             pl.col("dv").filter(pl.col("after")).median().alias("post"),
+             pl.col("dv").filter(pl.col("after")).len().alias("n_post"))
+        .filter((pl.col("n_pre") >= min_days) & (pl.col("n_post") >= min_days))
+        .select(((pl.col("post") / pl.col("pre")).log() / pl.col("split_factor").log()).abs().alias("r"))
+    )
+    if win.height == 0:
+        return CheckResult("volume_split_basis", "skip", f"no split with {min_days}+ traded days on both sides")
+    med = float(win["r"].median())
+    detail = (f"{win.height} splits; median |log(dollar volume after / before) / log(split)| = {med:.2f} "
+              f"(0 = volume split-adjusted, 1 = not; limit 0.5)")
+    if med <= 0.5:
+        return CheckResult("volume_split_basis", "pass", detail)
+    return CheckResult("volume_split_basis", "fail" if win.height >= min_events else "warn", detail)
+
+
+def check_actions(actions: pl.DataFrame | None, securities: pl.DataFrame, universe: pl.DataFrame,
+                  performance: tuple[str, ...], merger: tuple[str, ...], max_unmatched: float = 0.05,
+                  max_unclassified: float = 0.5) -> CheckResult:
+    """Vendor assumption 3: ACTIONS rows use the tickers of TICKERS(table=SEP), and delisting codes are
+    the ones `config/universe.yaml` classifies.
+
+    - unmatched: split and dividend rows whose ticker is not a SEP ticker, or that fall outside that
+      ticker's [first_price_date, last_price_date] (a reused ticker attributes them to the wrong company).
+    - unclassified: universe members that were delisted with a reason that is neither a performance nor
+      a merger code. They get `unknown_as` (performance: -30%); a renamed merger code would charge
+      -30% to every takeover and bias every label that contains one.
+    Fails when unmatched > `max_unmatched` or unclassified > `max_unclassified`; warns above a fifth of
+    each limit. Skips without raw ACTIONS."""
+    if actions is None:
+        return CheckResult("actions_coverage", "skip", "no raw ACTIONS table")
+    sec = securities.select("ticker", "first_price_date", "last_price_date")
+    corp = actions.filter(pl.col("action").is_in(["split", "dividend"])).select("ticker", "date")
+    joined = corp.join(sec, on="ticker", how="left")
+    unmatched = joined.filter(
+        pl.col("first_price_date").is_null()
+        | (pl.col("date") < pl.col("first_price_date")) | (pl.col("date") > pl.col("last_price_date"))
+    ).height
+    u_frac = unmatched / max(corp.height, 1)
+
+    members = universe.filter("in_universe").select("security_id").unique()
+    delisted = securities.join(members, on="security_id").filter(pl.col("delisted_date").is_not_null())
+    known = (*performance, *merger)
+    odd = delisted.filter(pl.col("delist_reason").is_null() | ~pl.col("delist_reason").is_in(known))
+    c_frac = odd.height / max(delisted.height, 1)
+    codes = odd.group_by(pl.col("delist_reason").fill_null("(none)")).len().sort("len", descending=True).head(5).rows()
+    detail = (f"split/dividend rows not matching a listed SEP ticker: {unmatched} of {corp.height} ({u_frac:.1%}, "
+              f"limit {max_unmatched:.0%}); delisted universe members without a classified reason: {odd.height} of "
+              f"{delisted.height} ({c_frac:.1%}, limit {max_unclassified:.0%}) {codes}")
+    if u_frac > max_unmatched or c_frac > max_unclassified:
+        return CheckResult("actions_coverage", "fail", detail)
+    if u_frac > max_unmatched / 5 or c_frac > max_unclassified / 5:
+        return CheckResult("actions_coverage", "warn", detail)
+    return CheckResult("actions_coverage", "pass", detail)
+
+
+def check_sector_coverage(universe: pl.DataFrame, securities: pl.DataFrame, max_missing: float = 0.05) -> CheckResult:
+    """Vendor assumption 4 (sector is current-only, not point-in-time) cannot be tested from one snapshot.
+    This only measures how many universe stock-months have no sector at all: those get no within-sector
+    ranks and fall back to the date mean in the sector-neutral benchmark. Warns above `max_missing`."""
+    m = universe.filter("in_universe").select("security_id").join(securities.select("security_id", "sector"),
+                                                                    on="security_id", how="left")
+    frac = m["sector"].is_null().mean() if m.height else 0.0
+    return _result("sector_coverage", frac <= max_missing,
+                   f"{frac:.1%} of universe stock-months have no sector (limit {max_missing:.0%}); sectors are the "
+                   "vendor's current classification applied to all history", severity="warn")
 
 
 def universe_counts(universe: pl.DataFrame) -> pl.DataFrame:
@@ -198,6 +330,9 @@ def run_all(store: Store, cfg: Config, report_dir: Path | None = None, *, today:
     fund = store.scan("fundamentals_pit").collect()
     macro = store.scan("macro_pit").collect()
     universe = store.scan("universe").collect()
+    mcap = store.scan("marketcap_daily").collect()
+    raw_actions = store.raw_path("sharadar", "ACTIONS")
+    actions = pl.read_parquet(raw_actions, columns=["ticker", "date", "action"]) if raw_actions.exists() else None
     q = cfg.quality
 
     results = [
@@ -205,6 +340,11 @@ def run_all(store: Store, cfg: Config, report_dir: Path | None = None, *, today:
         check_price_jumps(prices, q.max_daily_move_without_action),
         check_split_consistency(prices),
         check_share_basis(fund, prices),
+        check_marketcap_unit(mcap, prices, fund, cfg.universe.marketcap_unit),
+        check_volume_split_basis(prices),
+        check_actions(actions, securities, universe, tuple(cfg.delisting.performance_actions),
+                      tuple(cfg.delisting.merger_actions)),
+        check_sector_coverage(universe, securities),
         check_universe_counts(universe, q.max_monthly_count_change),
         check_universe_size(universe),
         check_delisted_present(universe, securities),
